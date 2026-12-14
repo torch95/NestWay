@@ -1,7 +1,10 @@
 import {
   ADULT_CHILD_GIFT_EXEMPTION_10Y,
+  HOUSING_PENSION_ACCRUAL_RATE,
   INHERITANCE_FINANCIAL_ASSET_DEDUCTION_CAP,
   INHERITANCE_LUMP_SUM_DEDUCTION,
+  SHAREHOLDER_LOAN_DEEMED_INTEREST_RATE,
+  SHAREHOLDER_LOAN_SAFE_HARBOR_PRINCIPAL,
   SIMULATION_BASE_YEAR,
   WORKPLACE_MIN_MONTHLY_SALARY_PER_EXEC,
 } from './constants';
@@ -11,6 +14,7 @@ import { sincereFilingStatusLine, summarizeSincereFiling } from './sincereFiling
 import {
   getCorporateExitDistributionYears,
   resolveCorporateExitBreakdown,
+  resolveSponsoredRegionalHealthInsurance,
   runCanonicalLedger,
   solveHouseholdExecutivePayroll,
 } from './ledgerKernel';
@@ -43,6 +47,7 @@ import {
   type OptimizationMasterPlan,
   type PensionClaimTiming,
   type PensionTimingComparison,
+  type ShareholderLoanStatus,
   type SimulationInputs,
   type StrategySummaryCard,
 } from './types';
@@ -59,6 +64,7 @@ export function solveSustainableMonthlyLiving(
     ? Math.min(45_000_000, initialHint + 3_000_000)
     : Math.min(45_000_000, Math.max(20_000_000, baseTarget * 3.0));
   for (let iter = 0; iter < steps; iter++) {
+    if (high - low < 10_000) break;
     const mid = Math.round((low + high) / 2);
     const trialInputs: SimulationInputs = {
       ...inputs,
@@ -67,7 +73,11 @@ export function solveSustainableMonthlyLiving(
         targetNetMonthlyLivingExpense: mid,
       },
     };
-    const sim = runCanonicalLedger(trialInputs, personalRatio);
+    const sim = runCanonicalLedger(trialInputs, personalRatio, {
+      skipNaiveBaseline: true,
+      terminalExitOnly: true,
+      stopOnDepletion: true,
+    });
     if (sim.depletionAgeSelf === null && sim.totalUnmetSpendingNeed <= 10_000) {
       low = mid;
     } else {
@@ -84,43 +94,62 @@ export function evaluateEstateForSim(
   const lastRow = sim.rows[sim.rows.length - 1];
   const discount = lastRow?.discountFactor ?? 1;
   const v = (n: number) => Math.round(n * discount);
+  const lastElapsedYears = Math.max(0, (lastRow?.yearIndex ?? 1) - 1);
 
   const reEval = evaluateRealEstateForYear(
     lastRow?.ageSelf ?? 100,
     inputs.realEstate,
-    sim.corporateRatio
+    sim.corporateRatio,
+    lastElapsedYears,
+    inputs.transition.inflationRate ?? 2.5
   );
-  const realEstateValue = v(reEval.effectiveAssessedValue);
 
-  // 개인 순금융자산 (IRP + ISA + 개인연금 + 일반과세계좌)
+  // 주택연금 이용 시 누적 원리금(대출금리+연보증료 연 4.0% 복리)을 공시가에서 차감 (비소구 하한 0원)
+  let housingPensionDebtNominal = 0;
+  for (const r of sim.rows) {
+    if (r.housingPensionInflow > 0) {
+      housingPensionDebtNominal = Math.round(
+        housingPensionDebtNominal * (1 + HOUSING_PENSION_ACCRUAL_RATE) +
+          r.housingPensionInflow * (1 + HOUSING_PENSION_ACCRUAL_RATE / 2)
+      );
+    }
+  }
+  const realEstateNominal = Math.max(0, reEval.effectiveAssessedValue - housingPensionDebtNominal);
+
+  // 개인 순금융자산 (IRP + ISA + 개인연금 + 일반과세계좌, 명목 기준)
   const personalFinNominal =
     (lastRow?.endIrp ?? 0) +
     (lastRow?.endIsa ?? 0) +
     (lastRow?.endPersonalPension ?? 0) +
     (lastRow?.endTaxable ?? 0);
-  const personalFin = v(personalFinNominal);
 
-  // 법인 순자산 (청산가치 기준)
+  // 법인 순자산 (청산가치 기준, 명목)
   const corpNetNominal = lastRow?.endCorpLiquidationNetValue ?? 0;
-  const corpNet = v(corpNetNominal);
 
-  const grossEstateValue = realEstateValue + personalFin + corpNet;
-
-  // 상증세법 §22 금융재산상속공제: 순금융재산의 20% (최대 2억 원 한도, 최대주주 비상장주식 제외)
-  const financialAssetDeduction = Math.min(
+  // 법정 공제(일괄공제 5억, 금융재산상속공제 최대 2억) 및 누진세율은 명목 기준으로 선산출 후 뷰 할인계수 적용
+  const grossEstateNominal = realEstateNominal + personalFinNominal + corpNetNominal;
+  const financialAssetDeductionNominal = Math.min(
     INHERITANCE_FINANCIAL_ASSET_DEDUCTION_CAP,
-    Math.round(personalFin * 0.20)
+    Math.round(personalFinNominal * 0.20)
   );
-
-  // 상증세법 §21 일괄공제 5억 원
-  const lumpSumAndSpouseDeduction = INHERITANCE_LUMP_SUM_DEDUCTION;
-
-  const inheritanceTaxableBase = Math.max(
+  const lumpSumDeductionNominal = INHERITANCE_LUMP_SUM_DEDUCTION;
+  const inheritanceTaxableBaseNominal = Math.max(
     0,
-    grossEstateValue - lumpSumAndSpouseDeduction - financialAssetDeduction
+    grossEstateNominal - lumpSumDeductionNominal - financialAssetDeductionNominal
+  );
+  const estimatedInheritanceTaxNominal = calculateGiftOrInheritanceTax(
+    inheritanceTaxableBaseNominal,
+    true
   );
 
-  const estimatedInheritanceTax = calculateGiftOrInheritanceTax(inheritanceTaxableBase, true);
+  const realEstateValue = v(realEstateNominal);
+  const personalFin = v(personalFinNominal);
+  const corpNet = v(corpNetNominal);
+  const grossEstateValue = v(grossEstateNominal);
+  const financialAssetDeduction = v(financialAssetDeductionNominal);
+  const lumpSumAndSpouseDeduction = v(lumpSumDeductionNominal);
+  const inheritanceTaxableBase = v(inheritanceTaxableBaseNominal);
+  const estimatedInheritanceTax = v(estimatedInheritanceTaxNominal);
 
   // 부동산 제외 순금융·법인 기준 세후 상속가치 (가처분 순자산과 직접 비교용)
   const netFinAndCorp = personalFin + corpNet;
@@ -155,22 +184,50 @@ export function evaluateCorporateBreakEven(
   const hasSpouse = inputs.pension.hasSpouse ?? true;
   const portfolio = evaluatePortfolio(inputs.asset);
   const currentLiquid = calculateCurrentLiquidAssets(inputs);
-  const estAnnualDiv = Math.round(
+  const inflationRate = (inputs.transition.inflationRate ?? 2.5) / 100;
+  const retIdx = Math.max(0, inputs.transition.targetRetirementAgeSelf - inputs.pension.currentAgeSelf);
+  const retCpi = Math.pow(1 + inflationRate, retIdx);
+  const isRealView = inputs.transition.viewMode === 'real';
+
+  // 은퇴 첫해 명목 기준으로 정적 건보·절세 실익과 법인 고정비를 동일 화폐 단위로 정렬 (실질·명목 모드 간 단위 불일치 제거)
+  const estAnnualDivToday = Math.round(
     inputs.asset.totalInvestment * (portfolio.effectiveDividendYield / 100)
   );
+  const estAnnualDivAtRet = Math.round(estAnnualDivToday * retCpi);
 
-  const regHealth = calculateRegionalHealthInsurance({
-    assessedPropertyValue:
-      inputs.realEstate.housingType === 'rent'
-        ? 0
-        : inputs.realEstate.officiallyAssessedValue,
-    leaseDeposit:
-      inputs.realEstate.housingType === 'rent' ? inputs.realEstate.leaseDeposit : 0,
+  const reAtRet = evaluateRealEstateForYear(
+    inputs.transition.targetRetirementAgeSelf,
+    inputs.realEstate,
+    0,
+    retIdx,
+    inputs.transition.inflationRate ?? 2.5
+  );
+  const rawRegHealth = calculateRegionalHealthInsurance({
+    assessedPropertyValue: reAtRet.effectiveAssessedValue,
+    leaseDeposit: reAtRet.effectiveLeaseDeposit,
     ownership: inputs.realEstate.ownership,
     fairMarketValueRatio: inputs.realEstate.fairMarketValueRatio,
     apply2024Reform: inputs.realEstate.apply2024HealthReform ?? true,
-    assessableAnnualIncome: estAnnualDiv,
+    assessableAnnualIncome: estAnnualDivAtRet,
     hasSpouse,
+  });
+  const generalSelfShare = hasSpouse
+    ? Math.min(1, Math.max(0, (inputs.asset.selfOwnershipPercent ?? 50) / 100))
+    : 1;
+  const selfDivAtRet = hasSpouse ? Math.round(estAnnualDivAtRet * generalSelfShare) : estAnnualDivAtRet;
+  const sponsoredRegHealth = resolveSponsoredRegionalHealthInsurance({
+    hasDependentSponsor: Boolean(inputs.realEstate.hasDependentSponsor),
+    hasSpouse,
+    assessedPropertyValue: reAtRet.effectiveAssessedValue,
+    leaseDeposit: reAtRet.effectiveLeaseDeposit,
+    ownership: inputs.realEstate.ownership,
+    fairMarketValueRatio: inputs.realEstate.fairMarketValueRatio,
+    apply2024Reform: inputs.realEstate.apply2024HealthReform ?? true,
+    selfPublicPension: 0,
+    spousePublicPension: 0,
+    selfFinancialIncome: selfDivAtRet,
+    spouseFinancialIncome: hasSpouse ? estAnnualDivAtRet - selfDivAtRet : 0,
+    regionalHealthEval: rawRegHealth,
   });
 
   const p100 = precomputedPersonal100 ?? runCanonicalLedger(inputs, 100);
@@ -184,26 +241,31 @@ export function evaluateCorporateBreakEven(
   const cRetRows = corpCandidate.rows.filter((r) => !r.isEmployed);
   const retYears = Math.max(1, pRetRows.length);
 
-  let totalHealthDiff = 0;
-  let totalTaxDiff = 0;
+  // 원장 연평균 차액도 은퇴 첫해 명목 단위로 정규화 (real/nominal 뷰 모드에 무관하게 동일 수치 보장)
+  let totalHealthDiffAtRet = 0;
+  let totalTaxDiffAtRet = 0;
   for (let i = 0; i < pRetRows.length; i++) {
     const pRow = pRetRows[i];
     const cRow = cRetRows[i] ?? pRow;
-    totalHealthDiff += Math.max(
+    const rowIdx = Math.max(0, pRow.yearIndex - 1);
+    const toRetScale = retCpi / Math.pow(1 + inflationRate, rowIdx);
+    totalHealthDiffAtRet += Math.max(
       0,
-      Math.round((pRow.personalHealthInsurance - cRow.personalHealthInsurance) * pRow.discountFactor)
+      Math.round((pRow.personalHealthInsurance - cRow.personalHealthInsurance) * toRetScale)
     );
     const pTax = pRow.personalIncomeAndDivTax + pRow.corpCorporateTax;
     const cTax = cRow.personalIncomeAndDivTax + cRow.corpCorporateTax;
-    totalTaxDiff += Math.round((pTax - cTax) * pRow.discountFactor);
+    totalTaxDiffAtRet += Math.round((pTax - cTax) * toRetScale);
   }
 
-  const ledgerAvgHealthShield = Math.round(totalHealthDiff / retYears);
-  const annualRegionalHealthInsShield = Math.max(regHealth.annualTotal, ledgerAvgHealthShield);
+  const ledgerAvgHealthShield = Math.round(totalHealthDiffAtRet / retYears);
+  const annualRegionalHealthInsShield = Math.max(
+    sponsoredRegHealth.annualTotal,
+    ledgerAvgHealthShield
+  );
 
   const execCount: 1 | 2 = hasSpouse ? inputs.corporate.executiveCount : 1;
   // G2: 임원 보수 노사 비용은 원장 첫 은퇴연도와 같은 기준(임원별 만 나이·국민연금 요율 스케줄)으로 산출
-  const retIdx = Math.max(0, inputs.transition.targetRetirementAgeSelf - inputs.pension.currentAgeSelf);
   const minPayroll = solveHouseholdExecutivePayroll(
     Math.max(
       WORKPLACE_MIN_MONTHLY_SALARY_PER_EXEC,
@@ -216,21 +278,33 @@ export function evaluateCorporateBreakEven(
   );
   const payrollFriction =
     minPayroll.annualTotalCorporatePayrollCost - minPayroll.annualTotalNetSalary;
-  const annualCorporateFixedCost =
-    Math.max(0, inputs.corporate.annualFixedMaintenanceFee || 0) + payrollFriction;
+  const indexMaint = inputs.corporate.indexMaintenanceFeeToInflation ?? true;
+  const rawMaintFee = Math.max(0, inputs.corporate.annualFixedMaintenanceFee || 0);
+  const maintFeeAtRet = indexMaint ? Math.round(rawMaintFee * retCpi) : rawMaintFee;
+  const annualCorporateFixedCost = maintFeeAtRet + payrollFriction;
 
-  const indDivTax = calculateIndividualCombinedTax(estAnnualDiv, 0).dividendTax;
-  const corpTax = calculateCorporateTax(estAnnualDiv, inputs.corporate.taxType);
+  const indDivTax = calculateIndividualCombinedTax(estAnnualDivAtRet, 0).dividendTax;
+  const corpTax = calculateCorporateTax(estAnnualDivAtRet, inputs.corporate.taxType);
   const staticTaxShield = Math.max(0, indDivTax - corpTax);
-  const ledgerAvgTaxShield = Math.max(0, Math.round(totalTaxDiff / retYears));
+  const ledgerAvgTaxShield = Math.max(0, Math.round(totalTaxDiffAtRet / retYears));
 
   const lifetimeNetWorthDiff = opt.finalDisposableNetWorth - p100.finalDisposableNetWorth;
+  const lastRowOpt = opt.rows[opt.rows.length - 1];
+  const lastRowP100 = p100.rows[p100.rows.length - 1];
+  const lastIdx = Math.max(0, (lastRowOpt?.yearIndex ?? 1) - 1);
+  const finalRealDiff = Math.round(
+    ((lastRowOpt?.endDisposableNetWorth ?? 0) - (lastRowP100?.endDisposableNetWorth ?? 0)) /
+      Math.pow(1 + inflationRate, lastIdx)
+  );
   const corpWinsInLedger = opt.corporateRatio > 0 && lifetimeNetWorthDiff > 0;
-  const annualizedNetWorthGain = corpWinsInLedger
-    ? Math.max(100_000, Math.round(lifetimeNetWorthDiff / retYears))
+  // E-4: 강건성 게이트(B7)가 법인안을 기각해 권고가 개인 100%면 손익분기 판정·실익 보정도 개인 기준으로 동기화
+  const robustRejected = recommendedPersonalRatio === 100 && opt.corporateRatio > 0;
+  const effectiveCorpWin = corpWinsInLedger && !robustRejected;
+  const annualizedNetWorthGain = effectiveCorpWin
+    ? Math.max(100_000, Math.round((finalRealDiff * retCpi) / retYears))
     : 0;
 
-  const annualTaxShield = corpWinsInLedger
+  const annualTaxShield = effectiveCorpWin
     ? Math.max(
         staticTaxShield,
         ledgerAvgTaxShield,
@@ -252,11 +326,10 @@ export function evaluateCorporateBreakEven(
     0,
     annualCorporateFixedCost - annualRegionalHealthInsShield
   );
+  // 은퇴 첫해 명목 부족분을 현재가치(retCpi 할인) 원화 임계점으로 환산해 실질·명목 모드 단위 통일
   const breakEvenLiquidAssetThreshold = Math.round(
-    Math.max(150_000_000, neededForFixedAfterHealth / (effectiveYield * 0.06))
+    Math.max(150_000_000, neededForFixedAfterHealth / (effectiveYield * 0.06) / retCpi)
   );
-  // E-4: 강건성 게이트(B7)가 법인안을 기각해 권고가 개인 100%면 손익분기 판정도 개인으로 동기화
-  const robustRejected = recommendedPersonalRatio === 100 && opt.corporateRatio > 0;
   const isAboveBreakEven =
     !robustRejected &&
     (corpWinsInLedger ||
@@ -271,7 +344,7 @@ export function evaluateCorporateBreakEven(
   const verdictSummary = robustRejected
     ? `수학적 최적안(개인 ${opt.personalRatio}% : 법인 ${opt.corporateRatio}%)은 개인 단독보다 100세 가처분 순자산이 ${formatKRW(Math.max(0, lifetimeNetWorthDiff))} 많지만, 법인 유지비 1.5배 또는 수익률 −0.5%p 스트레스에서 우위가 유지되지 않아 강건성 기준으로 법인 미설립(개인 100%)을 권고합니다.`
     : isAboveBreakEven
-    ? `최적 하이브리드(개인 ${opt.personalRatio}% : 법인 ${opt.corporateRatio}%) 적용 시 연간 건보·절세·과세이연 실익(${formatKRW(annualTotalBenefit)}/년)이 법인 유지·보수 비용(${formatKRW(annualCorporateFixedCost)}/년)을 상회하여, 개인 단독 대비 100세 가처분 순자산이 +${formatKRW(lifetimeNetWorthDiff)} 증가합니다.${
+    ? `최적 하이브리드(개인 ${opt.personalRatio}% : 법인 ${opt.corporateRatio}%) 적용 시 은퇴 첫해 기준 연간 건보·절세·과세이연 실익(${formatKRW(annualTotalBenefit)}/년)이 법인 유지·보수 비용(${formatKRW(annualCorporateFixedCost)}/년)을 상회하여, 개인 단독 대비 100세 가처분 순자산이 +${formatKRW(lifetimeNetWorthDiff)}${isRealView ? '(실질)' : ''} 증가합니다.${
         netAnnualAdvantage < 10_000_000
           ? ` (※ 단, 초기 정적 순실익이 연 +${formatKRW(netAnnualAdvantage)} 수준이며 주된 격차는 ${retYears}년 장기 과세이연·가수금 비과세 복리에서 발생하므로, 법인 설립·기장 및 상근 세무 소명 등 행정 비용 대비 실익을 함께 고려하세요.)`
           : ''
@@ -559,13 +632,27 @@ export function solveNestWaySlider(
   };
 
   const portfolio = evaluatePortfolio(inputs.asset);
-  const simCache = new Map<number, CanonicalLedgerRunResult>();
+  const fastSimCache = new Map<number, CanonicalLedgerRunResult>();
+  const fullSimCache = new Map<number, CanonicalLedgerRunResult>();
+  const getFastSim = (pRatio: number): CanonicalLedgerRunResult => {
+    const clamped = Math.min(100, Math.max(0, Math.round(pRatio)));
+    const full = fullSimCache.get(clamped);
+    if (full) return full;
+    const cached = fastSimCache.get(clamped);
+    if (cached) return cached;
+    const computed = runCanonicalLedger(inputs, clamped, {
+      skipNaiveBaseline: true,
+      terminalExitOnly: true,
+    });
+    fastSimCache.set(clamped, computed);
+    return computed;
+  };
   const getSim = (pRatio: number): CanonicalLedgerRunResult => {
     const clamped = Math.min(100, Math.max(0, Math.round(pRatio)));
-    const cached = simCache.get(clamped);
+    const cached = fullSimCache.get(clamped);
     if (cached) return cached;
     const computed = runCanonicalLedger(inputs, clamped);
-    simCache.set(clamped, computed);
+    fullSimCache.set(clamped, computed);
     return computed;
   };
 
@@ -594,7 +681,7 @@ export function solveNestWaySlider(
   let bestSim: CanonicalLedgerRunResult | null = null;
 
   for (const r of gridRatios) {
-    const sim = getSim(r);
+    const sim = getFastSim(r);
     if (isBetter(sim, bestSim)) {
       bestSim = sim;
       bestRatio = r;
@@ -604,7 +691,7 @@ export function solveNestWaySlider(
   // 2단계 정밀 탐색: ±5 → ±3 → ±2 → ±1 수축 후, ±1 언덕오르기(hill-climb)로 개선이 없을 때까지 수렴
   for (const step of [5, 3, 2, 1]) {
     for (const c of [Math.max(0, bestRatio - step), Math.min(100, bestRatio + step)]) {
-      const sim = getSim(c);
+      const sim = getFastSim(c);
       if (isBetter(sim, bestSim)) {
         bestSim = sim;
         bestRatio = c;
@@ -614,7 +701,7 @@ export function solveNestWaySlider(
   for (let guard = 0; guard < 100; guard += 1) {
     let improved = false;
     for (const c of [Math.max(0, bestRatio - 1), Math.min(100, bestRatio + 1)]) {
-      const sim = getSim(c);
+      const sim = getFastSim(c);
       if (isBetter(sim, bestSim)) {
         bestSim = sim;
         bestRatio = c;
@@ -624,7 +711,7 @@ export function solveNestWaySlider(
     if (!improved) break;
   }
   const allocationStatus: OptimizationMasterPlan['allocationStatus'] = gridRatios.every(
-    (r) => getSim(r).depletionAgeSelf !== null
+    (r) => getFastSim(r).depletionAgeSelf !== null
   )
     ? 'ALL_DEPLETE'
     : 'OK';
@@ -644,10 +731,14 @@ export function solveNestWaySlider(
       ? sustHybrid
       : solveSustainableMonthlyLiving(inputs, 0, undefined, 12);
 
-  // B7: r*의 개인 100% 대비 우위가 모델 오차 섭동(유지비 ×1.5, 수익률 −0.5%p)에서도 유지되는지 확인 (원장 +4회)
-  const beatsPersonalUnder = (perturbed: SimulationInputs) =>
-    runCanonicalLedger(perturbed, bestRatio).finalDisposableNetWorth >
-    runCanonicalLedger(perturbed, 100).finalDisposableNetWorth;
+  // B7: r*의 개인 100% 대비 우위가 모델 오차 섭동(유지비 ×1.5, 수익률 −0.5%p)에서도 유지되는지 확인
+  const beatsPersonalUnder = (perturbed: SimulationInputs, reusePersonal100 = false) =>
+    runCanonicalLedger(perturbed, bestRatio, { skipNaiveBaseline: true, terminalExitOnly: true })
+      .finalDisposableNetWorth >
+    (reusePersonal100
+      ? personal100.finalDisposableNetWorth
+      : runCanonicalLedger(perturbed, 100, { skipNaiveBaseline: true, terminalExitOnly: true })
+          .finalDisposableNetWorth);
   const recommendation = recommendAllocation({
     bestRatio,
     optimalFinal: optimalHybrid.finalDisposableNetWorth,
@@ -658,13 +749,16 @@ export function solveNestWaySlider(
     sustainablePersonal: sustPersonal,
     robustToMaintenance:
       bestRatio >= 100 ||
-      beatsPersonalUnder({
-        ...inputs,
-        corporate: {
-          ...inputs.corporate,
-          annualFixedMaintenanceFee: Math.round((inputs.corporate.annualFixedMaintenanceFee || 0) * 1.5),
+      beatsPersonalUnder(
+        {
+          ...inputs,
+          corporate: {
+            ...inputs.corporate,
+            annualFixedMaintenanceFee: Math.round((inputs.corporate.annualFixedMaintenanceFee || 0) * 1.5),
+          },
         },
-      }),
+        true
+      ),
     robustToReturn: bestRatio >= 100 || beatsPersonalUnder(shiftInputsReturn(inputs, -0.5)),
   });
   const recommendedRatio = recommendation.personalRatio;
@@ -676,7 +770,7 @@ export function solveNestWaySlider(
   const curveRatioSet = new Set<number>([...gridRatios, bestRatio]);
   const sortedCurveRatios = Array.from(curveRatioSet).sort((a, b) => a - b);
   const allocationCurve: AllocationCurvePoint[] = sortedCurveRatios.map((r) => {
-    const s = getSim(r);
+    const s = getFastSim(r);
     const interpSust = Math.round(
       (sustCorporate * (100 - r) + sustPersonal * r) / 100 / 10_000
     ) * 10_000;
@@ -777,7 +871,8 @@ export function solveNestWaySlider(
               claimTimingSpouse: timing,
             },
           },
-          activePersonalRatio
+          activePersonalRatio,
+          { skipNaiveBaseline: true, terminalExitOnly: true }
         );
     const claimAge = getPensionClaimStartAge(timing, SIMULATION_BASE_YEAR - inputs.pension.currentAgeSelf);
     const firstActiveRow = sim.rows.find((r) => r.publicPensionInflow > 0);
@@ -905,13 +1000,14 @@ export function solveNestWaySlider(
     );
     const sim =
       effectiveCount === currentEffectiveExec
-        ? getSim(targetExecRatio)
+        ? getFastSim(targetExecRatio)
         : runCanonicalLedger(
             {
               ...inputs,
               corporate: { ...inputs.corporate, executiveCount: effectiveCount },
             },
-            targetExecRatio
+            targetExecRatio,
+            { skipNaiveBaseline: true, terminalExitOnly: true }
           );
     return {
       executiveCount: effectiveCount,
@@ -1027,10 +1123,32 @@ export function solveNestWaySlider(
       ? '배우자 증여재산공제(10년 6억 원)를 활용해 사전증여 시, 양도소득세 이월과세(소득세법 §97의2, 10년 보유 요건)를 준수해야 취득가액 승계로 인한 양도세 회피 추징을 방지할 수 있습니다.'
       : null;
 
-  const shareholderLoanSafeHarborNote =
-    inputs.corporate.fundingStructure === 'shareholder_loan'
-      ? '가족법인 주주 무이자·저리 대여금(가수금)은 상증세법 §45의5에 따라 연 4.6% 당좌대출이자율 기준 연간 이자 상당액이 1,000만 원 이상(대여 원금 약 2.17억 원 초과)일 경우 증여세가 과세될 수 있으므로 분할 대여 또는 적정이자 수수가 필요합니다.'
-      : null;
+  const isShareholderLoan =
+    (inputs.corporate.fundingStructure ?? 'shareholder_loan') === 'shareholder_loan';
+  const maxPrincipal =
+    activeLedger.corporateRatio > 0
+      ? Math.max(
+          activeLedger.peakCorpPaidInCapital ?? 0,
+          activeLedger.blueprint.corporatePaidInCapital,
+          ...activeLedger.rows.map((r) => r.endCorpPaidInCapital)
+        )
+      : 0;
+  const safeHarborPrincipal = SHAREHOLDER_LOAN_SAFE_HARBOR_PRINCIPAL;
+  const exceedsSafeHarbor = isShareholderLoan && maxPrincipal > safeHarborPrincipal;
+  const annualDeemedInterest = Math.round(maxPrincipal * SHAREHOLDER_LOAN_DEEMED_INTEREST_RATE);
+  const shareholderLoanStatus: ShareholderLoanStatus = {
+    isShareholderLoan,
+    maxPrincipal,
+    safeHarborPrincipal,
+    exceedsSafeHarbor,
+    annualDeemedInterest,
+  };
+
+  const shareholderLoanSafeHarborNote = isShareholderLoan
+    ? exceedsSafeHarbor
+      ? `생애 최대 주주 가수금 원금이 ${formatKRW(maxPrincipal)}으로 2.17억 원 기준을 초과합니다 (연 4.6% 당좌대출이자율 기준 적정이자 연 약 ${formatKRW(annualDeemedInterest)}). 부부 100% 주주 구조에서는 무이자 대여가 일반적으로 증여의제 대상은 아니나, 자녀 지분이 포함되면 상증세법 §45의5에 따라 증여세가 과세될 수 있으므로 분할 대여 또는 적정이자 약정을 세무사와 사전 점검하세요.`
+      : '가족법인 주주 무이자·저리 대여금(가수금)은 부부 100% 주주 전제이며, 자녀 지분 참여 시 상증세법 §45의5에 따라 연 4.6% 당좌대출이자율 기준 연간 이자 상당액이 1,000만 원 이상(대여 원금 약 2.17억 원 초과)이면 증여세가 과세될 수 있습니다.'
+    : null;
 
   const estateDiagnostic: EstateAndGiftDiagnostic = {
     terminalValuationMode: inputs.corporate.terminalValuationMode ?? 'liquidation',
@@ -1039,6 +1157,7 @@ export function solveNestWaySlider(
     activeEstate: evaluateEstateForSim(activeLedger, inputs),
     spousalGiftCarryoverNote,
     shareholderLoanSafeHarborNote,
+    shareholderLoanStatus,
   };
 
   return {
@@ -1063,6 +1182,7 @@ export function solveNestWaySlider(
     sincereFilingSummary,
     recommendation,
     estateDiagnostic,
+    shareholderLoanStatus,
     computeTimeMs: Number((performance.now() - t0).toFixed(2)),
   };
 }

@@ -194,22 +194,25 @@ export function calculateAnnualPublicPension(params: {
   let spouseAnnual = Math.round(spouseMonthlyBase * 12 * cpiMultiplier);
 
   // 국민연금법 §66 (Early Old-Age Pension Suspension during income-earning employment before normal age)
+  // A값(2026 기준 실질)과 동일 단위로 비교하기 위해 명목 근로소득을 cpiMultiplier로 할인해 실질 소득 기준 판정
+  const selfWorkRealForEarly = Math.round((params.selfMonthlyWorkIncome ?? 0) / cpiMultiplier);
   if (
     pension.claimTimingSelf === 'early' &&
     ageSelf >= startSelf &&
     ageSelf < normalAgeSelf &&
     (params.isPreRetirementEmployed === true ||
-      (params.selfMonthlyWorkIncome ?? 0) > NATIONAL_PENSION_A_VALUE_MONTHLY)
+      selfWorkRealForEarly > NATIONAL_PENSION_A_VALUE_MONTHLY)
   ) {
     selfAnnual = 0;
   }
 
+  const spouseWorkRealForEarly = Math.round((params.spouseMonthlyWorkIncome ?? 0) / cpiMultiplier);
   if (
     hasSpouse &&
     pension.claimTimingSpouse === 'early' &&
     ageSpouse >= startSpouse &&
     ageSpouse < normalAgeSpouse &&
-    (params.spouseMonthlyWorkIncome ?? 0) > NATIONAL_PENSION_A_VALUE_MONTHLY
+    spouseWorkRealForEarly > NATIONAL_PENSION_A_VALUE_MONTHLY
   ) {
     spouseAnnual = 0;
   }
@@ -255,10 +258,21 @@ export interface RealEstateYearEvaluation {
 export function evaluateRealEstateForYear(
   ageSelf: number,
   realEstate: RealEstateInputs,
-  corporateRatioPercent: number
+  corporateRatioPercent: number,
+  elapsedYears = 0,
+  inflationRatePercent = 0
 ): RealEstateYearEvaluation {
-  const baseAssessed =
+  const indexAssessed = realEstate.indexAssessedValueToInflation ?? true;
+  const infRate = Math.max(0, inflationRatePercent || 0) / 100;
+  const cpiMultiplier =
+    indexAssessed && elapsedYears > 0 && infRate > 0
+      ? Math.pow(1 + infRate, Math.max(0, elapsedYears))
+      : 1;
+
+  const rawBaseAssessed =
     realEstate.housingType === 'rent' ? 0 : Math.max(0, realEstate.officiallyAssessedValue || 0);
+  const baseAssessed = Math.round(rawBaseAssessed * cpiMultiplier);
+  // 무주택 전세보증금은 반환채권이므로 물가 복리 증식을 적용하지 않고 명목 고정
   const baseDeposit =
     realEstate.housingType === 'rent' ? Math.max(0, realEstate.leaseDeposit || 0) : 0;
   const baseRentMonthly =
@@ -278,6 +292,7 @@ export function evaluateRealEstateForYear(
 
   if (tr.strategy === 'housing_pension') {
     const startAge = Math.max(55, tr.housingPensionStartAge ?? 65);
+    // 주택연금 월지급금은 법정 명목 정액(물가 미연동)
     const monthlyPayout = ageSelf >= startAge ? Math.max(0, tr.housingPensionMonthlyPayout || 0) : 0;
     return {
       effectiveAssessedValue: baseAssessed,
@@ -302,13 +317,18 @@ export function evaluateRealEstateForYear(
   }
 
   const isTriggerYear = ageSelf === triggerAge;
-  const newAssessed =
+  const rawNewAssessed =
     tr.strategy === 'sell_rent' || tr.targetHousingType === 'rent'
       ? 0
       : Math.max(0, tr.downsizedAssessedValue ?? 0);
+  const newAssessed = Math.round(rawNewAssessed * cpiMultiplier);
+  // 전환 후 반전세·월세 보증금은 전환 시점(triggerAge) 명목가액으로 1회 확정 후 이후 복리 증식 차단
+  const triggerElapsed = Math.max(0, elapsedYears - Math.max(0, ageSelf - triggerAge));
+  const triggerCpi =
+    indexAssessed && triggerElapsed > 0 && infRate > 0 ? Math.pow(1 + infRate, triggerElapsed) : 1;
   const newDeposit =
     tr.strategy === 'sell_rent' || tr.targetHousingType === 'rent'
-      ? Math.max(0, tr.targetLeaseDeposit ?? 0)
+      ? Math.round(Math.max(0, tr.targetLeaseDeposit ?? 0) * triggerCpi)
       : 0;
   const newMonthlyRent =
     tr.strategy === 'sell_rent'
@@ -322,7 +342,10 @@ export function evaluateRealEstateForYear(
 
   if (isTriggerYear) {
     const fallbackSurplus = Math.max(0, baseAssessed - newAssessed - newDeposit);
-    const totalSurplus = Math.max(0, tr.downsizingActualSurplusCash ?? fallbackSurplus);
+    const totalSurplus =
+      tr.downsizingActualSurplusCash !== undefined
+        ? Math.round(Math.max(0, tr.downsizingActualSurplusCash) * triggerCpi)
+        : fallbackSurplus;
     // [Phase G1 Guard] 순수 개인(cRatio===0)일 때는 매각 잉여금이 법인으로 증발하지 않도록 전액 개인 귀속
     const effectiveCorpShare =
       corporateRatioPercent <= 0

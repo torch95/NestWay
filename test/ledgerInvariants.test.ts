@@ -1696,6 +1696,81 @@ totalCheckedYears += preRetireLargeRes.rows.length;
       `세액공제 한도 초과 불공제 원금(1,200만 원)은 비과세 반환되므로 청산 실수령액이 커야 함 (${exitWithUncredited} vs ${exitWithoutUncredited})`
     );
   }
+
+  // Engine Refinement: Day-0 미실현 평가차익 40% 법인 이전 양도세(6,050만 원) + 1차 연도 해외 기본공제 이중 적용 차단 + 피부양자 면제 및 기준선 정합
+  {
+    const gain40Inputs = defineInputs({
+      asset: {
+        ...DEFAULT_SIMULATION_INPUTS.asset,
+        totalInvestment: 1_000_000_000,
+        initialUnrealizedGainPercent: 40,
+      },
+      corporate: { ...DEFAULT_SIMULATION_INPUTS.corporate, injectionTiming: 'now' },
+    });
+    const r40 = runCanonicalLedger(gain40Inputs, 0);
+    check(
+      r40.maxAccountingResidualAbs === 0 &&
+        r40.blueprint.initialCorpTransferTax === 60_500_000 &&
+        r40.rows[0].taxOverseasCapGains === 60_500_000,
+      `미실현 평가차익 40%(10억, 법인 100% 즉시) 첫해 이전 양도세 6,050만 원 & 잔차 0원 (실측 tax=${r40.blueprint.initialCorpTransferTax}, res=${r40.maxAccountingResidualAbs})`
+    );
+    totalCheckedYears += r40.rows.length;
+
+    // 1차 연도 Day-0 법인 이전(50%)과 재직기 목돈 지출이 겹칠 때 해외주식 기본공제(500만) 1회만 적용
+    const overlapInputs = defineInputs({
+      asset: {
+        ...DEFAULT_SIMULATION_INPUTS.asset,
+        totalInvestment: 1_000_000_000,
+        initialUnrealizedGainPercent: 40,
+        growthRate: 0,
+        dividendYield: 0,
+        overseasEtfRatio: 100,
+      },
+      cashflow: {
+        ...DEFAULT_SIMULATION_INPUTS.cashflow,
+        lumpSumEvents: [{ id: 'y1-out', ageSelf: 50, type: 'outflow', amount: 100_000_000, label: '1차연도 지출' }],
+      },
+      transition: { ...DEFAULT_SIMULATION_INPUTS.transition, preRetirementMonthlySavings: 0, inflationRate: 0 },
+      corporate: { ...DEFAULT_SIMULATION_INPUTS.corporate, injectionTiming: 'now' },
+    });
+    const rOverlap = runCanonicalLedger(overlapInputs, 50);
+    const day0OvGain = 200_000_000; // 5억 * 40%
+    const y1WithdrawOvGain = Math.round(rOverlap.rows[0].stage6OverseasTaxableWithdrawal * 0.4);
+    const expectedCombinedOvTax = Math.round(Math.max(0, day0OvGain + y1WithdrawOvGain - 5_000_000) * 0.22);
+    check(
+      rOverlap.maxAccountingResidualAbs === 0 &&
+        Math.abs(rOverlap.rows[0].taxOverseasCapGains - expectedCombinedOvTax) <= 10,
+      `1차 연도 법인 이전+근로기 인출 시 해외 기본공제 1회 정합 (기대 ${expectedCombinedOvTax}, 실측 ${rOverlap.rows[0].taxOverseasCapGains})`
+    );
+    totalCheckedYears += rOverlap.rows.length;
+
+    // 자녀 피부양자 등재 가능(hasDependentSponsor=true): 5억, 공시가 7억, 60세 은퇴 시 65세 지역건보 0원 + 기준선 동일 적용
+    const sponsoredInputs = defineInputs({
+      asset: { ...DEFAULT_SIMULATION_INPUTS.asset, totalInvestment: 500_000_000 },
+      realEstate: {
+        ...DEFAULT_SIMULATION_INPUTS.realEstate,
+        officiallyAssessedValue: 700_000_000,
+        hasDependentSponsor: true,
+      },
+      pension: {
+        ...DEFAULT_SIMULATION_INPUTS.pension,
+        currentAgeSelf: 60,
+        currentAgeSpouse: 58,
+        expectedMonthlyPensionSelf: 1_200_000,
+        expectedMonthlyPensionSpouse: 800_000,
+      },
+      transition: { ...DEFAULT_SIMULATION_INPUTS.transition, targetRetirementAgeSelf: 60, preRetirementMonthlySavings: 0 },
+    });
+    const rSponsored = runCanonicalLedger(sponsoredInputs, 100);
+    const r65 = rSponsored.rows.find((r) => r.ageSelf === 65)!;
+    check(
+      rSponsored.maxAccountingResidualAbs === 0 &&
+        r65.personalHealthInsurance === 0 &&
+        r65.isSponsoredHealthDependent === true,
+      `자녀 피부양자 등재(5억, 공시가 7억) 65세 지역건보료 0원 (실측 ${r65.personalHealthInsurance})`
+    );
+    totalCheckedYears += rSponsored.rows.length;
+  }
 }
 
 console.log(

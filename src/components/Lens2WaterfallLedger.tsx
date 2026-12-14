@@ -1363,7 +1363,9 @@ export const Lens2WaterfallLedger: React.FC<Lens2WaterfallLedgerProps> = ({
                               {r.personalHealthInsurance === 0
                                 ? r.isEmployed
                                   ? '재직 직장가입자 — 지역건보 0원'
-                                  : '법인 임원 직장가입 방어로 지역건보 0원'
+                                  : r.isSponsoredHealthDependent
+                                    ? '직장가입자 자녀(가족) 피부양자 등재 — 지역건보 0원'
+                                    : '법인 임원 직장가입 방어로 지역건보 0원'
                                 : `공시가·공적연금(50%)·금융소득 기준 부과 · 피부양자 요건 ${
                                     r.isHealthDependentEligible ? '충족' : '초과(탈락)'
                                   }`}
@@ -1399,14 +1401,32 @@ export const Lens2WaterfallLedger: React.FC<Lens2WaterfallLedgerProps> = ({
                             <li>
                               법인 임원 4대보험·근로소득세:{' '}
                               <strong>{fmt(scale(r.corpPayrollTaxAndInsurance, r))}</strong> (
-                              {r.ageSelf >= 60
-                                ? '만 60세 이상 국민연금 면제 — 직장건보·고용보험만 부과'
-                                : `임원 급여분 직장건보·국민연금 ${(getNationalPensionRateTotal(r.yearIndex - 1) * 100).toFixed(1)}%·고용보험`}
+                              {(() => {
+                                if (r.corpPayrollTaxAndInsurance === 0) return '임원 급여 미지급 — 0원';
+                                const execCnt =
+                                  (inputs.pension.hasSpouse ?? true) ? inputs.corporate.executiveCount : 1;
+                                const npPct = (getNationalPensionRateTotal(r.yearIndex - 1) * 100).toFixed(1);
+                                if (execCnt === 2) {
+                                  if (r.ageSelf >= 60 && r.ageSpouse >= 60) {
+                                    return '부부 모두 만 60세 이상 국민연금 면제 — 직장건보·근로소득세만 부과 (등기임원 고용보험 제외)';
+                                  }
+                                  if (r.ageSelf >= 60 && r.ageSpouse < 60) {
+                                    return `본인(${r.ageSelf}세) 국민연금 면제 · 배우자(${r.ageSpouse}세) 국민연금 ${npPct}% + 부부 직장건보·근로소득세`;
+                                  }
+                                  if (r.ageSelf < 60 && r.ageSpouse >= 60) {
+                                    return `배우자(${r.ageSpouse}세) 국민연금 면제 · 본인(${r.ageSelf}세) 국민연금 ${npPct}% + 부부 직장건보·근로소득세`;
+                                  }
+                                  return `부부 공동임원 직장건보·국민연금 ${npPct}%·근로소득세 (등기임원 고용보험 제외)`;
+                                }
+                                return r.ageSelf >= 60
+                                  ? '만 60세 이상 국민연금 면제 — 직장건보·근로소득세만 부과 (등기임원 고용보험 제외)'
+                                  : `임원 급여분 직장건보·국민연금 ${npPct}%·근로소득세 (등기임원 고용보험 제외)`;
+                              })()}
                               )
                             </li>
                             <li>
                               법인 세무기장·유지비:{' '}
-                              <strong>{fmt(scale(r.corpMaintenanceAndFixedCost, r))}</strong> (연간 법인 기장·결산 고정비)
+                              <strong>{fmt(scale(r.corpMaintenanceAndFixedCost, r))}</strong> (연간 법인 기장·결산 고정비{inputs.corporate.indexMaintenanceFeeToInflation ?? true ? ' · 물가연동' : ' · 명목고정'})
                             </li>
                           </ul>
                         </div>

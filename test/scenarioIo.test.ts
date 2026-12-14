@@ -88,4 +88,34 @@ assert(sanitized.asset.totalInvestment === defineInputs().asset.totalInvestment,
 assert(sanitized.corporate.taxType === 'transparent' && sanitized.corporate.executiveCount === 2, 'Invalid enum & executiveCount sanitized');
 assert(sanitized.pension.currentAgeSelf === 99, 'Extreme age clamped safely');
 
-console.log('✅ PASS: scenarioIo.test.ts (6 presets + optional fields + bare root + user_state.json + trust-boundary fuzzing)');
+// 5. Decimal initialUnrealizedGainPercent (33.5%) and new boolean flags round-trip with 0-won error
+const fractionalInputs = defineInputs({
+  asset: { ...defineInputs().asset, initialUnrealizedGainPercent: 33.5 },
+  realEstate: {
+    ...defineInputs().realEstate,
+    indexAssessedValueToInflation: false,
+    hasDependentSponsor: true,
+  },
+  corporate: {
+    ...defineInputs().corporate,
+    indexMaintenanceFeeToInflation: false,
+  },
+});
+const fractionalRestored = parseScenarioJson(serializeScenario(fractionalInputs));
+assert(
+  fractionalRestored.asset.initialUnrealizedGainPercent === 33.5,
+  `Fractional initialUnrealizedGainPercent preserved without rounding (${fractionalRestored.asset.initialUnrealizedGainPercent})`
+);
+assert(
+  fractionalRestored.realEstate.indexAssessedValueToInflation === false &&
+    fractionalRestored.realEstate.hasDependentSponsor === true &&
+    fractionalRestored.corporate.indexMaintenanceFeeToInflation === false,
+  'New inflation indexing and dependent sponsor boolean flags preserved across round-trip'
+);
+assert(
+  solveNestWaySlider(fractionalRestored).activeLedger.finalDisposableNetWorth ===
+    solveNestWaySlider(fractionalInputs).activeLedger.finalDisposableNetWorth,
+  '0-Won round-trip parity with decimal initialUnrealizedGainPercent 33.5%'
+);
+
+console.log('✅ PASS: scenarioIo.test.ts (6 presets + optional fields + bare root + user_state.json + trust-boundary fuzzing + decimal gain ratio)');

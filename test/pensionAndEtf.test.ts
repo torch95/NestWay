@@ -318,5 +318,71 @@ check(
   );
 }
 
-console.log('✅ PASS: pensionAndEtf.test.ts (26 assertions passed)');
+// 10. Engine refinement: 조기노령연금 실질 A값 비교(§66) + 공시가 물가연동·전세보증금 명목고정 검증
+{
+  // 20년 경과(물가 2.5%, cpi ≈ 1.6386) 후 명목 월보수 400만 원은 실질 약 244만 원(< A값 319.3만 원)이므로 조기연금 지급정지 대상 아님
+  const earlyRealCompare = calculateAnnualPublicPension({
+    ageSelf: 62,
+    ageSpouse: 60,
+    elapsedYears: 20,
+    inflationRatePercent: 2.5,
+    pension: {
+      ...DEFAULT_SIMULATION_INPUTS.pension,
+      hasSpouse: false,
+      claimTimingSelf: 'early',
+      expectedMonthlyPensionSelf: 1_500_000,
+    },
+    isPreRetirementEmployed: false,
+    selfMonthlyWorkIncome: 4_000_000,
+  });
+  check(
+    earlyRealCompare.selfAnnual > 0,
+    `조기노령연금 §66 실질 A값 비교: 명목 400만(실질 244만 < A값 319만)은 지급정지되지 않아야 함 (실측 ${earlyRealCompare.selfAnnual})`
+  );
+
+  // 자가 공시가 물가연동 vs 무주택 전세보증금 명목 고정
+  const ownIdx = evaluateRealEstateForYear(
+    70,
+    { ...DEFAULT_SIMULATION_INPUTS.realEstate, housingType: 'own', officiallyAssessedValue: 1_000_000_000, indexAssessedValueToInflation: true },
+    0,
+    20,
+    2.5
+  );
+  const rentIdx = evaluateRealEstateForYear(
+    70,
+    { ...DEFAULT_SIMULATION_INPUTS.realEstate, housingType: 'rent', officiallyAssessedValue: 0, leaseDeposit: 500_000_000, indexAssessedValueToInflation: true },
+    0,
+    20,
+    2.5
+  );
+  check(
+    ownIdx.effectiveAssessedValue === Math.round(1_000_000_000 * Math.pow(1.025, 20)),
+    `자가 공시가 20년 물가연동 반영 (실측 ${ownIdx.effectiveAssessedValue})`
+  );
+  check(
+    rentIdx.effectiveLeaseDeposit === 500_000_000,
+    `무주택 전세보증금은 반환채권으로 물가 복리 증식 차단 (명목 고정 5억, 실측 ${rentIdx.effectiveLeaseDeposit})`
+  );
+
+  // sell_rent 전환 시점 보증금 고정 검증 (65세 전환 후 75세에도 보증금 동결)
+  const sellRentCfg = {
+    ...DEFAULT_SIMULATION_INPUTS.realEstate,
+    indexAssessedValueToInflation: true,
+    transition: {
+      ...DEFAULT_SIMULATION_INPUTS.realEstate.transition!,
+      strategy: 'sell_rent' as const,
+      downsizingAge: 65,
+      targetLeaseDeposit: 300_000_000,
+      monthlyRentExpense: 1_000_000,
+    },
+  };
+  const at65 = evaluateRealEstateForYear(65, sellRentCfg, 0, 15, 2.5);
+  const at75 = evaluateRealEstateForYear(75, sellRentCfg, 0, 25, 2.5);
+  check(
+    at65.effectiveLeaseDeposit === at75.effectiveLeaseDeposit && at65.effectiveLeaseDeposit > 300_000_000,
+    `반전세 전환 보증금은 전환 시점(65세) 명목가액으로 고정되어야 함 (65세 ${at65.effectiveLeaseDeposit} vs 75세 ${at75.effectiveLeaseDeposit})`
+  );
+}
+
+console.log('✅ PASS: pensionAndEtf.test.ts (30 assertions passed)');
 

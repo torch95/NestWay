@@ -4,6 +4,10 @@ import {
   CORPORATE_DIVIDEND_GROSS_UP_RATE_2027,
   CORPORATE_NOL_CARRYFORWARD_YEARS,
   CORPORATE_NOL_DEDUCTION_CAP_RATIO,
+  DEPENDENT_HIGH_PROPERTY_INCOME_CAP,
+  DEPENDENT_INCOME_CAP,
+  DEPENDENT_PROPERTY_ABSOLUTE_CAP,
+  DEPENDENT_PROPERTY_TAX_BASE_CAP,
   DIVIDEND_WITHHOLDING_TAX_RATE,
   EFFECTIVE_HEALTH_INSURANCE_RATE,
   HEALTH_INSURANCE_BASE_RATE,
@@ -55,6 +59,7 @@ import {
   type CanonicalYearRow,
   type CorporateTaxType,
   type DayOneBlueprint,
+  type OwnershipType,
   type SimulationInputs,
 } from './types';
 
@@ -279,19 +284,230 @@ export function resolvePersonalExitNetWorth(
 }
 
 /**
+ * 직장가입자 자녀(가족) 피부양자 등재 가능 시 지역가입자 건보료 정밀 판정 (국민건강보험법 시행규칙 별표1의2)
+ * - 재산요건: 부부 각자 명의 재산세 과세표준을 인별 분리 판정 (공동명의 50%, 단독명의는 본인 전액·배우자 0)
+ * - 소득요건: 부부 모두 인별 소득 한도(과표 ≤ 5.4억: 2,000만, 5.4~9억: 1,000만)를 충족해야 하며, 1인 초과 시 동반 탈락
+ */
+export function resolveSponsoredRegionalHealthInsurance(params: {
+  hasDependentSponsor: boolean;
+  hasSpouse: boolean;
+  assessedPropertyValue: number;
+  leaseDeposit: number;
+  ownership: OwnershipType;
+  fairMarketValueRatio: number;
+  apply2024Reform: boolean;
+  selfPublicPension: number;
+  spousePublicPension: number;
+  selfFinancialIncome: number;
+  spouseFinancialIncome: number;
+  regionalHealthEval: ReturnType<typeof calculateRegionalHealthInsurance>;
+}): {
+  annualTotal: number;
+  isSponsoredDependent: boolean;
+  selfSponsored: boolean;
+  spouseSponsored: boolean;
+} {
+  if (!params.hasDependentSponsor) {
+    return {
+      annualTotal: params.regionalHealthEval.annualTotal,
+      isSponsoredDependent: false,
+      selfSponsored: false,
+      spouseSponsored: false,
+    };
+  }
+
+  const fmv = (params.fairMarketValueRatio || 60) / 100;
+  const propBaseTotal = Math.max(0, params.assessedPropertyValue) * fmv;
+  const isJoint = params.hasSpouse && params.ownership === 'joint';
+  const selfPropBase = isJoint ? propBaseTotal / 2 : propBaseTotal;
+  const spousePropBase = params.hasSpouse ? (isJoint ? propBaseTotal / 2 : 0) : 0;
+
+  const pf = (x: number) => (x > HEALTH_INSURANCE_FINANCIAL_INCOME_CLIFF ? x : 0);
+  const selfDepIncome = Math.max(0, params.selfPublicPension) + pf(Math.max(0, params.selfFinancialIncome));
+  const spouseDepIncome = params.hasSpouse
+    ? Math.max(0, params.spousePublicPension) + pf(Math.max(0, params.spouseFinancialIncome))
+    : 0;
+
+  const selfPropOk = selfPropBase <= DEPENDENT_PROPERTY_ABSOLUTE_CAP;
+  const spousePropOk = !params.hasSpouse || spousePropBase <= DEPENDENT_PROPERTY_ABSOLUTE_CAP;
+
+  const selfIncomeCap =
+    selfPropBase > DEPENDENT_PROPERTY_TAX_BASE_CAP
+      ? DEPENDENT_HIGH_PROPERTY_INCOME_CAP
+      : DEPENDENT_INCOME_CAP;
+  const spouseIncomeCap =
+    spousePropBase > DEPENDENT_PROPERTY_TAX_BASE_CAP
+      ? DEPENDENT_HIGH_PROPERTY_INCOME_CAP
+      : DEPENDENT_INCOME_CAP;
+  const bothIncomeOk =
+    selfDepIncome <= selfIncomeCap && (!params.hasSpouse || spouseDepIncome <= spouseIncomeCap);
+
+  if (!bothIncomeOk) {
+    return {
+      annualTotal: params.regionalHealthEval.annualTotal,
+      isSponsoredDependent: false,
+      selfSponsored: false,
+      spouseSponsored: false,
+    };
+  }
+
+  if (selfPropOk && spousePropOk) {
+    return {
+      annualTotal: 0,
+      isSponsoredDependent: true,
+      selfSponsored: true,
+      spouseSponsored: params.hasSpouse,
+    };
+  }
+
+  // 부부 소득요건은 모두 충족하나 1인만 재산요건(9억 초과)으로 탈락한 경우(단독명의 등): 탈락자 본인분만 지역건보 부과
+  if (!selfPropOk && spousePropOk && params.hasSpouse) {
+    const selfAssessable =
+      pf(Math.max(0, params.selfFinancialIncome)) + Math.round(Math.max(0, params.selfPublicPension) * 0.5);
+    const selfReg = calculateRegionalHealthInsurance({
+      assessedPropertyValue: isJoint ? params.assessedPropertyValue / 2 : params.assessedPropertyValue,
+      leaseDeposit: params.leaseDeposit,
+      ownership: 'single',
+      fairMarketValueRatio: params.fairMarketValueRatio,
+      apply2024Reform: params.apply2024Reform,
+      assessableAnnualIncome: selfAssessable,
+      hasSpouse: false,
+    });
+    return {
+      annualTotal: selfReg.annualTotal,
+      isSponsoredDependent: false,
+      selfSponsored: false,
+      spouseSponsored: true,
+    };
+  }
+
+  return {
+    annualTotal: params.regionalHealthEval.annualTotal,
+    isSponsoredDependent: false,
+    selfSponsored: false,
+    spouseSponsored: false,
+  };
+}
+
+/**
+ * 개인 일반과세계좌 → 가족법인 이전 시점(Day-0 즉시 이전 또는 은퇴 D-Day 일괄 이전)의
+ * 해외주식 양도소득세(연 1회 250만/500만 공제) 및 국내 과세형 ETF 종합소득 누진세 정산
+ */
+export function settleTaxableToCorpTransfer(params: {
+  grossTransfer: number;
+  gainRatio: number;
+  overseasRatio: number;
+  krxTaxableGainRatio: number;
+  hasSpouse: boolean;
+  explicitSelfShare?: number;
+  generalSelfShare: number;
+  priorOvRealizedGain?: number;
+  priorOvTaxPaid?: number;
+  existingTaxableDividend?: number;
+  selfPublicPension?: number;
+  spousePublicPension?: number;
+  selfOtherBase?: number;
+  spouseOtherBase?: number;
+  grossUpRate?: number;
+}): {
+  ovRealizedGain: number;
+  krxRealizedGain: number;
+  ovTax: number;
+  krxTax: number;
+  totalTax: number;
+  netTransfer: number;
+} {
+  const gross = Math.max(0, Math.round(params.grossTransfer));
+  const gr = Math.min(1, Math.max(0, params.gainRatio));
+  if (gross <= 0 || gr <= 0) {
+    return {
+      ovRealizedGain: 0,
+      krxRealizedGain: 0,
+      ovTax: 0,
+      krxTax: 0,
+      totalTax: 0,
+      netTransfer: gross,
+    };
+  }
+
+  const realizedGain = Math.round(gross * gr);
+  const ovRealizedGain = Math.round(realizedGain * Math.min(1, Math.max(0, params.overseasRatio)));
+  const krxRealizedGain = Math.round(
+    realizedGain * Math.min(Math.max(0, 1 - params.overseasRatio), Math.max(0, params.krxTaxableGainRatio))
+  );
+
+  const priorOvGain = Math.max(0, Math.round(params.priorOvRealizedGain ?? 0));
+  const priorOvTax = Math.max(0, Math.round(params.priorOvTaxPaid ?? 0));
+  const ovTax =
+    ovRealizedGain > 0
+      ? Math.max(
+          0,
+          calculateOverseasCapitalGainsTax(
+            priorOvGain + ovRealizedGain,
+            params.hasSpouse,
+            params.explicitSelfShare
+          ) - priorOvTax
+        )
+      : 0;
+
+  let krxTax = 0;
+  if (krxRealizedGain > 0) {
+    const baseDiv = Math.max(0, Math.round(params.existingTaxableDividend ?? 0));
+    const before = calculateHouseholdCombinedTax({
+      taxableDividend: baseDiv,
+      corpDividend: 0,
+      selfPublicPension: params.selfPublicPension ?? 0,
+      spousePublicPension: params.spousePublicPension ?? 0,
+      selfOtherBase: params.selfOtherBase ?? 0,
+      spouseOtherBase: params.spouseOtherBase ?? 0,
+      hasSpouse: params.hasSpouse,
+      dividendSelfShare: params.generalSelfShare,
+      grossUpRate: params.grossUpRate,
+    }).totalTax;
+    const after = calculateHouseholdCombinedTax({
+      taxableDividend: baseDiv + krxRealizedGain,
+      corpDividend: 0,
+      selfPublicPension: params.selfPublicPension ?? 0,
+      spousePublicPension: params.spousePublicPension ?? 0,
+      selfOtherBase: params.selfOtherBase ?? 0,
+      spouseOtherBase: params.spouseOtherBase ?? 0,
+      hasSpouse: params.hasSpouse,
+      dividendSelfShare: params.generalSelfShare,
+      grossUpRate: params.grossUpRate,
+    }).totalTax;
+    krxTax = Math.max(0, after - before);
+  }
+
+  const totalTax = Math.min(gross, ovTax + krxTax);
+  return {
+    ovRealizedGain,
+    krxRealizedGain,
+    ovTax,
+    krxTax,
+    totalTax,
+    netTransfer: Math.max(0, gross - totalTax),
+  };
+}
+
+/**
  * 단일 정규 5대 바스켓 원장 커널 (Single Canonical 5-Basket Ledger Kernel)
  * 개인 100%, 법인 100%, 하이브리드 최적해(r*) 전 전략을 단 하나의 연차 전이 루프로 구동한다.
  */
 export function runCanonicalLedger(
   rawInputs: SimulationInputs,
-  overridePersonalRatio?: number
+  overridePersonalRatio?: number,
+  options?: { skipNaiveBaseline?: boolean; terminalExitOnly?: boolean; stopOnDepletion?: boolean }
 ): CanonicalLedgerRunResult {
+  const skipNaiveBaseline = Boolean(options?.skipNaiveBaseline);
+  const terminalExitOnly = Boolean(options?.terminalExitOnly);
+  const stopOnDepletion = Boolean(options?.stopOnDepletion);
   const inputs: SimulationInputs = {
     ...rawInputs,
     cashflow: normalizeCashflow(rawInputs.cashflow),
   };
 
   const hasSpouse = inputs.pension.hasSpouse ?? true;
+  const hasDependentSponsor = Boolean(inputs.realEstate.hasDependentSponsor);
   const pRatio = Math.min(
     100,
     Math.max(0, Math.round(overridePersonalRatio ?? inputs.hybrid.personalRatio ?? 50))
@@ -329,6 +545,7 @@ export function runCanonicalLedger(
   // 초기 5대 바스켓 시드 (3-A & 4-A):
   // - 기존 절세계좌(IRP, ISA, 연금저축)는 개인 명의 계좌에 그대로 보존
   // - 자유 투자 금융자산(totalInvestment)만 pRatio : cRatio 비율로 개인 일반과세계좌와 법인(출자원금)에 배분
+  // - 기보유 미실현 평가차익 비중(initialUnrealizedGainPercent)을 일반계좌 취득원가 및 Day-0 법인 이전 세금에 반영
   let irp =
     Math.max(0, Math.round(acc.selfRetirementPensionBalance || 0)) +
     (hasSpouse ? Math.max(0, Math.round(acc.spouseRetirementPensionBalance || 0)) : 0);
@@ -340,6 +557,10 @@ export function runCanonicalLedger(
     Math.max(0, Math.round(acc.selfPersonalPensionBalance || 0)) +
     (hasSpouse ? Math.max(0, Math.round(acc.spousePersonalPensionBalance || 0)) : 0);
   const initialFreeInvestment = Math.max(0, Math.round(inputs.asset.totalInvestment || 0));
+  const initialGainRatio = Math.min(
+    0.9,
+    Math.max(0, (inputs.asset.initialUnrealizedGainPercent ?? 0) / 100)
+  );
 
   let isa = initialConfiguredIsa;
   let isaBasis = isa;
@@ -358,9 +579,33 @@ export function runCanonicalLedger(
     (initialConfiguredIsa === 0 && !selfHasIsa && !spouseHasIsa ? (hasSpouse ? 2 : 1) : activeIsaPersons);
   let personalPension = initialConfiguredPersonalPension;
   let taxable = Math.round(initialFreeInvestment * (preRetPRatio / 100));
-  let taxableBasis = taxable;
-  let corp = initialFreeInvestment - taxable;
+  let taxableBasis = Math.round(taxable * (1 - initialGainRatio));
+  const initialCorpGross = initialFreeInvestment - taxable;
+
+  // Day-0 즉시 법인 이전 시 기보유 미실현 평가차익 양도·배당세 선차감 정산
+  const day0Transfer =
+    !corpDeferred && cRatio > 0 && initialCorpGross > 0 && initialGainRatio > 0
+      ? settleTaxableToCorpTransfer({
+          grossTransfer: initialCorpGross,
+          gainRatio: initialGainRatio,
+          overseasRatio,
+          krxTaxableGainRatio,
+          hasSpouse,
+          explicitSelfShare,
+          generalSelfShare,
+        })
+      : {
+          ovRealizedGain: 0,
+          krxRealizedGain: 0,
+          ovTax: 0,
+          krxTax: 0,
+          totalTax: 0,
+          netTransfer: initialCorpGross,
+        };
+  const initialCorpTransferTax = day0Transfer.totalTax;
+  let corp = day0Transfer.netTransfer;
   let corpPaidInCapital = corp;
+  let peakCorpPaidInCapital = corpPaidInCapital;
   // A1: 법인 투자자산 취득원가(실현주의 과세 기준) — 출자·이전 원금과 재투자 배당은 가산, 현금 유출 시 비례 차감
   let corpBasis = corp;
   const isCapitalStockMode = inputs.corporate.fundingStructure === 'capital_stock';
@@ -426,8 +671,9 @@ export function runCanonicalLedger(
   // 1-a: 지역/직장 건보 소득월액은 전년도 소득 기준으로 부과되므로 법인 과세배당 및 국내기타ETF 매매차익은 다음 해 건보 베이스에 반영
   let prevYearExtraFinancialIncome = 0;
   let uncreditedPensionBasis = 0;
-  let naiveBook = irp + isa + personalPension + taxable + corp;
-  let naiveBasis = naiveBook;
+  let naiveBook = irp + isa + personalPension + initialFreeInvestment;
+  let naiveBasis =
+    irp + isa + personalPension + Math.round(initialFreeInvestment * (1 - initialGainRatio));
   let prevNaiveExtraFin = 0;
 
   // 1-c: 퇴직소득 과세 계층 — D-Day 퇴직금의 법정 퇴직소득세(인별 근속연수·환산급여 공제)를 본인·배우자 각자 산출하고,
@@ -467,45 +713,56 @@ export function runCanonicalLedger(
 
   let blueprintSnapshot: DayOneBlueprint | null = null;
   const rows: CanonicalYearRow[] = [];
+  const cpiFactorStep = 1 + inflationRate;
+  let cpiLivingMultiplier = 1;
 
   for (let idx = 0; idx < horizonYears; idx++) {
+    if (idx > 0) cpiLivingMultiplier *= cpiFactorStep;
     const yearIndex = idx + 1;
     const ageSelf = currentAgeSelf + idx;
     const ageSpouse = currentAgeSpouse + idx;
     const isEmployed = ageSelf < targetRetirementAgeSelf;
     const yearsSinceRetirement = ageSelf - targetRetirementAgeSelf;
-    const discountFactor = isRealView ? 1 / Math.pow(1 + inflationRate, idx) : 1;
+    const discountFactor = isRealView ? 1 / cpiLivingMultiplier : 1;
+    const yearGrossUpRate = idx >= 1 ? CORPORATE_DIVIDEND_GROSS_UP_RATE_2027 : undefined;
 
     // 은퇴 D-Day 원장 진입 시점: 퇴직금 유입 및 D-Day 청사진 스냅샷 기록 (3-A & 4-A)
     let dDaySeveranceInflow = 0;
     let dDaySeveranceLumpTax = 0; // 일시 수령 시 D-Day에 즉시 원천징수하는 퇴직소득세
     let dDayNetSeveranceAdded = 0;
     let dDayCorpTransferGross = 0;
-    let dDayCorpTransferOvTax = 0;
-    let dDayCorpTransferKrxTax = 0;
-    let dDayOvRealizedGain = 0;
-    let dDayKrxRealizedGain = 0;
+    let dDayCorpTransferOvTax = idx === 0 ? day0Transfer.ovTax : 0;
+    let dDayCorpTransferKrxTax = idx === 0 ? day0Transfer.krxTax : 0;
+    let dDayOvRealizedGain = idx === 0 ? day0Transfer.ovRealizedGain : 0;
+    let dDayKrxRealizedGain = idx === 0 ? day0Transfer.krxRealizedGain : 0;
     if (ageSelf === targetRetirementAgeSelf) {
       if (corpDeferred && cRatio > 0 && taxable > 0) {
         const gross = Math.round(taxable * (cRatio / 100));
         const gainRatio = Math.max(0, (taxable - taxableBasis) / taxable);
-        const gain = Math.round(gross * gainRatio);
-        dDayOvRealizedGain = Math.round(gain * overseasRatio);
-        dDayKrxRealizedGain = Math.round(gain * krxTaxableGainRatio);
-        dDayCorpTransferOvTax = calculateOverseasCapitalGainsTax(
-          dDayOvRealizedGain,
+        const settled = settleTaxableToCorpTransfer({
+          grossTransfer: gross,
+          gainRatio,
+          overseasRatio,
+          krxTaxableGainRatio,
           hasSpouse,
-          explicitSelfShare
-        );
-        dDayCorpTransferKrxTax = Math.round(
-          dDayKrxRealizedGain * DIVIDEND_WITHHOLDING_TAX_RATE
-        );
-        const net = gross - dDayCorpTransferOvTax - dDayCorpTransferKrxTax;
+          explicitSelfShare,
+          generalSelfShare,
+          priorOvRealizedGain: dDayOvRealizedGain,
+          priorOvTaxPaid: dDayCorpTransferOvTax,
+          existingTaxableDividend: dDayKrxRealizedGain,
+          grossUpRate: yearGrossUpRate,
+        });
+        dDayOvRealizedGain += settled.ovRealizedGain;
+        dDayKrxRealizedGain += settled.krxRealizedGain;
+        dDayCorpTransferOvTax += settled.ovTax;
+        dDayCorpTransferKrxTax += settled.krxTax;
+        const net = settled.netTransfer;
         const basisRemoved = Math.round((taxableBasis * gross) / taxable);
         taxable -= gross;
         taxableBasis = taxable > 0 ? Math.max(0, taxableBasis - basisRemoved) : 0;
         corp += net;
         corpPaidInCapital += net;
+        peakCorpPaidInCapital = Math.max(peakCorpPaidInCapital, corpPaidInCapital);
         corpBasis += net;
         dDayCorpTransferGross = gross;
       }
@@ -540,11 +797,12 @@ export function runCanonicalLedger(
         allocTaxable: taxable,
         allocCorporate: corp,
         corporatePaidInCapital: corpPaidInCapital,
+        initialCorpTransferTax,
         isaStrategySummary: '3년 의무보유 후 30년 만기 연장 (100세 영구 비과세/9.9% 분리과세 & 건보료 0원)',
       };
     }
 
-    // D-Day 퇴직금 유입 전 기초 잔액 기록 (회계 항등식에서 dDaySeveranceInflow는 유입항에, dDaySeveranceLumpTax는 세금항에 계상)
+    // D-Day 퇴직금 유입 전 기초 잔액 기록 (회계 항등식에서 dDaySeveranceInflow는 유입항에, dDaySeveranceLumpTax·Day-0 이전세는 세금항에 계상)
     const startIrp =
       ageSelf === targetRetirementAgeSelf
         ? irp - (inputs.transition.severanceTransferToIrp ? dDayNetSeveranceAdded : 0)
@@ -565,7 +823,7 @@ export function runCanonicalLedger(
       yearCapitalRegTax += r;
     }
     if (ageSelf === targetRetirementAgeSelf && dDayCorpTransferGross > 0) {
-      const net = dDayCorpTransferGross - dDayCorpTransferOvTax - dDayCorpTransferKrxTax;
+      const net = dDayCorpTransferGross - (dDayCorpTransferOvTax + dDayCorpTransferKrxTax - (idx === 0 ? initialCorpTransferTax : 0));
       if (net > 0) {
         const r = applyCorpCapitalRegTax(net);
         yearCapitalRegTax += r;
@@ -701,6 +959,7 @@ export function runCanonicalLedger(
       taxableBasis += toTaxable;
       corp += toCorp;
       corpPaidInCapital += toCorp;
+      peakCorpPaidInCapital = Math.max(peakCorpPaidInCapital, corpPaidInCapital);
       corpBasis += toCorp;
       if (toCorp > 0) {
         const r = applyCorpCapitalRegTax(toCorp);
@@ -713,7 +972,9 @@ export function runCanonicalLedger(
     const reEval = evaluateRealEstateForYear(
       ageSelf,
       inputs.realEstate,
-      isEmployed && corpDeferred ? 0 : cRatio
+      isEmployed && corpDeferred ? 0 : cRatio,
+      idx,
+      inputs.transition.inflationRate ?? 2.5
     );
     const realEstateCashInflow =
       reEval.downsizingPersonalCashInflow + reEval.downsizingCorpCashInflow;
@@ -724,16 +985,22 @@ export function runCanonicalLedger(
     if (reEval.downsizingCorpCashInflow > 0) {
       corp += reEval.downsizingCorpCashInflow;
       corpPaidInCapital += reEval.downsizingCorpCashInflow;
+      peakCorpPaidInCapital = Math.max(peakCorpPaidInCapital, corpPaidInCapital);
       corpBasis += reEval.downsizingCorpCashInflow;
       const r = applyCorpCapitalRegTax(reEval.downsizingCorpCashInflow);
       yearCapitalRegTax += r;
     }
 
+    const indexMaintToInflation = inputs.corporate.indexMaintenanceFeeToInflation ?? true;
+    const rawTargetMaint = Math.max(0, Math.round(inputs.corporate.annualFixedMaintenanceFee || 0));
+    const targetMaint = indexMaintToInflation
+      ? Math.round(rawTargetMaint * cpiLivingMultiplier)
+      : rawTargetMaint;
+
     // 1-b: 은퇴 후 법인 임원 재직 시 보수월액 사전 산출 (국민연금 재직자 감액 §63조의2 판정용)
     let execSelfGrossMonthly = 0;
     let execSpouseGrossMonthly = 0;
     if (!isEmployed && cRatio > 0 && corp > 0) {
-      const targetMaint = Math.max(0, Math.round(inputs.corporate.annualFixedMaintenanceFee || 0));
       const availForPayroll = Math.max(0, corp - Math.min(corp, targetMaint));
       const peekPayroll = solveHouseholdExecutivePayroll(
         targetMonthlyNetPerExec,
@@ -763,7 +1030,6 @@ export function runCanonicalLedger(
     const publicPensionInflow = pubPen.totalAnnual;
     const housingPensionInflow = isEmployed ? 0 : reEval.annualHousingPensionInflow;
 
-    const cpiLivingMultiplier = Math.pow(1 + inflationRate, idx);
     let lumpSumEventInflow = 0;
     let lumpSumEventOutflow = 0;
     const lumpSumEventLabels: string[] = [];
@@ -780,6 +1046,7 @@ export function runCanonicalLedger(
           taxableBasis += toTaxable;
           corp += toCorp;
           corpPaidInCapital += toCorp;
+          peakCorpPaidInCapital = Math.max(peakCorpPaidInCapital, corpPaidInCapital);
           corpBasis += toCorp;
           if (toCorp > 0) {
             const r = applyCorpCapitalRegTax(toCorp);
@@ -821,7 +1088,6 @@ export function runCanonicalLedger(
     if (cRatio > 0 && (corp > 0 || carriedCorpRealizedGain !== 0)) {
       let corpRealizedGainThisYear = 0;
       if (corp > 0) {
-        const targetMaint = Math.max(0, Math.round(inputs.corporate.annualFixedMaintenanceFee || 0));
         const baseMaint = isEmployed ? 0 : Math.min(corp, targetMaint);
         corpRealizedGainThisYear += realizeCorpOutflow(baseMaint);
         corp -= baseMaint;
@@ -899,7 +1165,6 @@ export function runCanonicalLedger(
     // B4-E3: 소득세는 개인 단위 — 본인·배우자 각자의 공적연금·임원 근로소득 과표 위에 가구 배당을 지분 균등 귀속
     const spouseExecTaxableBase = effectiveExecCount === 2 ? spouseExecEarnedTaxableBase : 0;
     let krxRealizedGainThisYear = dDayKrxRealizedGain;
-    const yearGrossUpRate = idx >= 1 ? CORPORATE_DIVIDEND_GROSS_UP_RATE_2027 : undefined;
     const householdIndTax = (corpDividend: number, extraTaxableDividend = 0) =>
       calculateHouseholdCombinedTax({
         taxableDividend: taxableDivIncome + extraTaxableDividend,
@@ -912,13 +1177,14 @@ export function runCanonicalLedger(
         dividendSelfShare: generalSelfShare,
         grossUpRate: yearGrossUpRate,
       });
-    const combinedIndTax = householdIndTax(0);
-    let taxPublicAndDiv = combinedIndTax.totalTax + dDayCorpTransferKrxTax;
+    const combinedIndTax = householdIndTax(0, krxRealizedGainThisYear);
+    const nonPrepaidCombinedTax = Math.max(0, combinedIndTax.totalTax - dDayCorpTransferKrxTax);
+    let taxPublicAndDiv = nonPrepaidCombinedTax + dDayCorpTransferKrxTax;
     let taxPrivatePensionAndIrp = 0;
     let taxOverseasCapGains = dDayCorpTransferOvTax;
     let taxIsaAndSeveranceLump = dDaySeveranceLumpTax;
     const dDayPrepaidTax = dDaySeveranceLumpTax + dDayCorpTransferTax;
-    let personalIncomeAndDivTax = combinedIndTax.totalTax + dDayPrepaidTax;
+    let personalIncomeAndDivTax = nonPrepaidCombinedTax + dDayPrepaidTax;
     const nonWithdrawalTaxBaseline = personalIncomeAndDivTax;
     // 가구 연금소득세(연금저축 + IRP 운용수익분): 인별 1,500만 한도를 각자 적용하되,
     // 부부 각자 IRP 계좌를 보유한 경우(0 < iShare < 1) 잔여 저율 한도(1,500만)가 남은 배우자 계좌에서 우선 인출
@@ -1004,6 +1270,7 @@ export function runCanonicalLedger(
         ? Math.min(selfDependent.headroom, spouseDependent.headroom)
         : 0;
     let personalHealthInsurance = 0;
+    let isSponsoredHealthDependent = false;
     if (isWorkplaceSubscriber) {
       // 직장가입자 보수외소득 월액보험료는 임원 인별로 연 2,000만 초과분에 부과
       const selfNonSalary = personFinancial(selfFinancialShare) + Math.round(pubPen.selfAnnual * 0.5);
@@ -1024,7 +1291,22 @@ export function runCanonicalLedger(
         }).annualTotal;
       }
     } else if (!isEmployed) {
-      personalHealthInsurance = regionalHealthEval.annualTotal;
+      const sponsored = resolveSponsoredRegionalHealthInsurance({
+        hasDependentSponsor,
+        hasSpouse,
+        assessedPropertyValue: reEval.effectiveAssessedValue,
+        leaseDeposit: reEval.effectiveLeaseDeposit,
+        ownership: inputs.realEstate.ownership,
+        fairMarketValueRatio: inputs.realEstate.fairMarketValueRatio,
+        apply2024Reform: inputs.realEstate.apply2024HealthReform ?? true,
+        selfPublicPension: pubPen.selfAnnual,
+        spousePublicPension: pubPen.spouseAnnual,
+        selfFinancialIncome: selfFinancialShare,
+        spouseFinancialIncome: hasSpouse ? rawFinancialIncomeForHealth - selfFinancialShare : 0,
+        regionalHealthEval,
+      });
+      personalHealthInsurance = sponsored.annualTotal;
+      isSponsoredHealthDependent = sponsored.isSponsoredDependent;
     }
 
     const includePropTax = inputs.realEstate.includePropertyTax ?? true;
@@ -1141,14 +1423,21 @@ export function runCanonicalLedger(
 
       if (isEmployed) {
         // 재직기 중 일시 목돈 지출 발생 시: 연금계좌(IRP·연금저축) 중도해지는 차단하고,
-        // ① 일반과세계좌(해외양도세·국내기타ETF 매매차익 배당세 Gross-Up 반영) → ② 법인 출자원금(가수금 비과세 한도 내) → ③ ISA → ④ 법인 과세배당 순으로 정산
+        // ① 일반과세계좌(해외양도세·국내기타ETF 매매차익 배당세 Gross-Up 반영, 1차 연도 법인 이전과 해외 연 1회 공제 공유) → ② 법인 출자원금(가수금 비과세 한도 내) → ③ ISA → ④ 법인 과세배당 순으로 정산
         if (remNeed > 0 && taxable > 0) {
           const gainRatio = taxable > 0 ? Math.max(0, (taxable - taxableBasis) / taxable) : 0;
           let grossNeeded = Math.min(taxable, remNeed);
           for (let iter = 0; iter < 8; iter++) {
             const ovPortion = Math.round(grossNeeded * overseasRatio);
             const ovGain = Math.round(ovPortion * gainRatio);
-            const capTax = calculateOverseasCapitalGainsTax(ovGain, hasSpouse, explicitSelfShare);
+            const capTax = Math.max(
+              0,
+              calculateOverseasCapitalGainsTax(
+                dDayOvRealizedGain + ovGain,
+                hasSpouse,
+                explicitSelfShare
+              ) - dDayCorpTransferOvTax
+            );
             const krxPortion = Math.round(grossNeeded * krxTaxableGainRatio);
             const krxGain = Math.round(krxPortion * gainRatio);
             const krxDivTax = Math.max(
@@ -1166,10 +1455,13 @@ export function runCanonicalLedger(
           const overseasPortion = Math.round(grossNeeded * overseasRatio);
           const domesticPortion = grossNeeded - overseasPortion;
           const overseasRealizedGain = Math.round(overseasPortion * gainRatio);
-          const capitalGainsTax = calculateOverseasCapitalGainsTax(
-            overseasRealizedGain,
-            hasSpouse,
-            explicitSelfShare
+          const capitalGainsTax = Math.max(
+            0,
+            calculateOverseasCapitalGainsTax(
+              dDayOvRealizedGain + overseasRealizedGain,
+              hasSpouse,
+              explicitSelfShare
+            ) - dDayCorpTransferOvTax
           );
           const krxTaxablePortion = Math.round(grossNeeded * krxTaxableGainRatio);
           const krxRealizedGain = Math.round(krxTaxablePortion * gainRatio);
@@ -1571,53 +1863,86 @@ export function runCanonicalLedger(
       corpMaintenanceAndFixedCost +
       additionalPensionContribution;
 
-    // 무지성 단순 일반계좌 보유 기준선 대비 절세·건보 방어액 산출
-    const totalEndAssetsForNaive = irp + isa + personalPension + taxable + corp;
-    let naiveLumpTax = 0;
-    if (ageSelf === targetRetirementAgeSelf && severanceGross > 0) {
-      naiveLumpTax = totalSeveranceTax;
-      const naiveNetSev = Math.max(0, severanceGross - naiveLumpTax);
-      naiveBook += naiveNetSev;
-      naiveBasis += naiveNetSev;
-    }
-    const naiveGrowth = Math.round(naiveBook * (activeGrowthRate / 100));
-    const naiveDiv = Math.round(naiveBook * (baseDivYield / 100));
-    naiveBook = Math.max(
-      0,
-      naiveBook + naiveGrowth + naiveDiv + annualEmploymentSavings + realEstateCashInflow + lumpSumEventInflow
-    );
-    naiveBasis =
-      naiveBook > 0
-        ? naiveBasis + Math.max(0, naiveDiv) + annualEmploymentSavings + realEstateCashInflow + lumpSumEventInflow
-        : 0;
-    const naiveTaxableDiv = Math.round(Math.max(0, naiveDiv) * taxableDivRatio);
-    const naiveBaseTax =
-      calculateHouseholdCombinedTax({
-        taxableDividend: naiveTaxableDiv,
-        corpDividend: 0,
-        selfPublicPension: pubPen.selfAnnual,
-        spousePublicPension: pubPen.spouseAnnual,
-        selfOtherBase: 0,
-        spouseOtherBase: 0,
-        hasSpouse,
-      }).totalTax + naiveLumpTax;
-    const naiveHealth = isEmployed
-      ? 0
-      : calculateRegionalHealthInsurance({
+    // 무지성 단순 일반계좌 보유 기준선 대비 절세·건보 방어액 산출 (이분탐색·강건성 검증 시 생략 가능)
+    let naiveBaselineTaxAndHealth = totalTaxHealthAndFees;
+    let annualTaxAndHealthSaved = 0;
+    if (!skipNaiveBaseline) {
+      const totalEndAssetsForNaive = irp + isa + personalPension + taxable + corp;
+      let naiveLumpTax = 0;
+      if (ageSelf === targetRetirementAgeSelf && severanceGross > 0) {
+        naiveLumpTax = totalSeveranceTax;
+        const naiveNetSev = Math.max(0, severanceGross - naiveLumpTax);
+        naiveBook += naiveNetSev;
+        naiveBasis += naiveNetSev;
+      }
+      const naiveGrowth = Math.round(naiveBook * (activeGrowthRate / 100));
+      const naiveDiv = Math.round(naiveBook * (baseDivYield / 100));
+      naiveBook = Math.max(
+        0,
+        naiveBook + naiveGrowth + naiveDiv + annualEmploymentSavings + realEstateCashInflow + lumpSumEventInflow
+      );
+      naiveBasis =
+        naiveBook > 0
+          ? naiveBasis + Math.max(0, naiveDiv) + annualEmploymentSavings + realEstateCashInflow + lumpSumEventInflow
+          : 0;
+      const naiveTaxableDiv = Math.round(Math.max(0, naiveDiv) * taxableDivRatio);
+      const naiveBaseTax =
+        calculateHouseholdCombinedTax({
+          taxableDividend: naiveTaxableDiv,
+          corpDividend: 0,
+          selfPublicPension: pubPen.selfAnnual,
+          spousePublicPension: pubPen.spouseAnnual,
+          selfOtherBase: 0,
+          spouseOtherBase: 0,
+          hasSpouse,
+        }).totalTax + naiveLumpTax;
+      let naiveHealth = 0;
+      if (!isEmployed) {
+        const naiveRawFin = naiveTaxableDiv + prevNaiveExtraFin;
+        const naiveRegionalEval = calculateRegionalHealthInsurance({
           assessedPropertyValue: reEval.effectiveAssessedValue,
           leaseDeposit: reEval.effectiveLeaseDeposit,
           ownership: inputs.realEstate.ownership,
           fairMarketValueRatio: inputs.realEstate.fairMarketValueRatio,
           apply2024Reform: inputs.realEstate.apply2024HealthReform ?? true,
           assessableAnnualIncome:
-            householdHealthFinancialIncome(naiveTaxableDiv + prevNaiveExtraFin, hasSpouse) +
+            householdHealthFinancialIncome(naiveRawFin, hasSpouse, generalSelfShare) +
             Math.round(publicPensionInflow * 0.5),
           hasSpouse,
+        });
+        const naiveSelfFin = hasSpouse ? Math.round(naiveRawFin * generalSelfShare) : naiveRawFin;
+        naiveHealth = resolveSponsoredRegionalHealthInsurance({
+          hasDependentSponsor,
+          hasSpouse,
+          assessedPropertyValue: reEval.effectiveAssessedValue,
+          leaseDeposit: reEval.effectiveLeaseDeposit,
+          ownership: inputs.realEstate.ownership,
+          fairMarketValueRatio: inputs.realEstate.fairMarketValueRatio,
+          apply2024Reform: inputs.realEstate.apply2024HealthReform ?? true,
+          selfPublicPension: pubPen.selfAnnual,
+          spousePublicPension: pubPen.spouseAnnual,
+          selfFinancialIncome: naiveSelfFin,
+          spouseFinancialIncome: hasSpouse ? naiveRawFin - naiveSelfFin : 0,
+          regionalHealthEval: naiveRegionalEval,
         }).annualTotal;
-    const naiveDivCashUsed = Math.min(
-      naiveBook,
-      naiveTaxableDiv,
-      Math.max(
+      }
+      const naiveDivCashUsed = Math.min(
+        naiveBook,
+        naiveTaxableDiv,
+        Math.max(
+          0,
+          requiredLivingOutflow +
+            naiveBaseTax +
+            personalPropertyTax +
+            naiveHealth +
+            additionalPensionContribution -
+            publicPensionInflow -
+            housingPensionInflow
+        )
+      );
+      naiveBook -= naiveDivCashUsed;
+      naiveBasis = naiveBook > 0 ? Math.max(0, naiveBasis - naiveDivCashUsed) : 0;
+      const naiveRemNeed = Math.max(
         0,
         requiredLivingOutflow +
           naiveBaseTax +
@@ -1625,63 +1950,51 @@ export function runCanonicalLedger(
           naiveHealth +
           additionalPensionContribution -
           publicPensionInflow -
-          housingPensionInflow
-      )
-    );
-    naiveBook -= naiveDivCashUsed;
-    naiveBasis = naiveBook > 0 ? Math.max(0, naiveBasis - naiveDivCashUsed) : 0;
-    const naiveRemNeed = Math.max(
-      0,
-      requiredLivingOutflow +
-        naiveBaseTax +
-        personalPropertyTax +
-        naiveHealth +
-        additionalPensionContribution -
-        publicPensionInflow -
-        housingPensionInflow -
-        naiveDivCashUsed
-    );
-    let naiveCapTax = 0;
-    let naiveKrxTax = 0;
-    if (naiveRemNeed > 0 && naiveBook > 0) {
-      const naiveGainRatio = Math.max(0, (naiveBook - naiveBasis) / naiveBook);
-      const naiveGrossSell = Math.min(
-        naiveBook,
-        Math.ceil(
-          naiveRemNeed /
-            Math.max(0.75, 1 - naiveGainRatio * (overseasRatio * 0.22 + krxTaxableGainRatio * 0.154))
-        )
+          housingPensionInflow -
+          naiveDivCashUsed
       );
-      const naiveOvGain = Math.round(naiveGrossSell * overseasRatio * naiveGainRatio);
-      naiveCapTax = calculateOverseasCapitalGainsTax(naiveOvGain, hasSpouse, explicitSelfShare);
-      const naiveKrxGain = Math.round(naiveGrossSell * krxTaxableGainRatio * naiveGainRatio);
-      naiveKrxTax =
-        naiveKrxGain > 0
-          ? Math.max(
-              0,
-              calculateHouseholdCombinedTax({
-                taxableDividend: naiveTaxableDiv + naiveKrxGain,
-                corpDividend: 0,
-                selfPublicPension: pubPen.selfAnnual,
-                spousePublicPension: pubPen.spouseAnnual,
-                selfOtherBase: 0,
-                spouseOtherBase: 0,
-                hasSpouse,
-              }).totalTax - (naiveBaseTax - naiveLumpTax)
-            )
-          : 0;
-      const naiveBasisRemoved = naiveBook > 0 ? Math.round((naiveBasis * naiveGrossSell) / naiveBook) : 0;
-      naiveBook -= naiveGrossSell;
-      naiveBasis = naiveBook > 0 ? Math.max(0, naiveBasis - naiveBasisRemoved) : 0;
-      prevNaiveExtraFin = naiveKrxGain;
-    } else {
-      prevNaiveExtraFin = 0;
+      let naiveCapTax = 0;
+      let naiveKrxTax = 0;
+      if (naiveRemNeed > 0 && naiveBook > 0) {
+        const naiveGainRatio = Math.max(0, (naiveBook - naiveBasis) / naiveBook);
+        const naiveGrossSell = Math.min(
+          naiveBook,
+          Math.ceil(
+            naiveRemNeed /
+              Math.max(0.75, 1 - naiveGainRatio * (overseasRatio * 0.22 + krxTaxableGainRatio * 0.154))
+          )
+        );
+        const naiveOvGain = Math.round(naiveGrossSell * overseasRatio * naiveGainRatio);
+        naiveCapTax = calculateOverseasCapitalGainsTax(naiveOvGain, hasSpouse, explicitSelfShare);
+        const naiveKrxGain = Math.round(naiveGrossSell * krxTaxableGainRatio * naiveGainRatio);
+        naiveKrxTax =
+          naiveKrxGain > 0
+            ? Math.max(
+                0,
+                calculateHouseholdCombinedTax({
+                  taxableDividend: naiveTaxableDiv + naiveKrxGain,
+                  corpDividend: 0,
+                  selfPublicPension: pubPen.selfAnnual,
+                  spousePublicPension: pubPen.spouseAnnual,
+                  selfOtherBase: 0,
+                  spouseOtherBase: 0,
+                  hasSpouse,
+                }).totalTax - (naiveBaseTax - naiveLumpTax)
+              )
+            : 0;
+        const naiveBasisRemoved = naiveBook > 0 ? Math.round((naiveBasis * naiveGrossSell) / naiveBook) : 0;
+        naiveBook -= naiveGrossSell;
+        naiveBasis = naiveBook > 0 ? Math.max(0, naiveBasis - naiveBasisRemoved) : 0;
+        prevNaiveExtraFin = naiveKrxGain;
+      } else {
+        prevNaiveExtraFin = 0;
+      }
+      naiveBaselineTaxAndHealth =
+        naiveBook > 0 || totalEndAssetsForNaive > 0
+          ? naiveBaseTax + naiveCapTax + naiveKrxTax + naiveHealth + personalPropertyTax
+          : totalTaxHealthAndFees;
+      annualTaxAndHealthSaved = naiveBaselineTaxAndHealth - totalTaxHealthAndFees;
     }
-    const naiveBaselineTaxAndHealth =
-      naiveBook > 0 || totalEndAssetsForNaive > 0
-        ? naiveBaseTax + naiveCapTax + naiveKrxTax + naiveHealth + personalPropertyTax
-        : totalTaxHealthAndFees;
-    const annualTaxAndHealthSaved = naiveBaselineTaxAndHealth - totalTaxHealthAndFees;
 
     const endIrp = irp;
     const endIsa = isa;
@@ -1691,44 +2004,54 @@ export function runCanonicalLedger(
     const endBookTotal = endIrp + endIsa + endPersonalPension + endTaxable + endCorp;
     const endCorpPendingRealizedGain = isCorpYearlyRecognition ? 0 : corpPendingRealizedGain;
     const endCorpCarryforwardLoss = corpNolBuckets.reduce((s, b) => s + b.amount, 0);
-    const endCorpLiquidationNetValue = resolveCorporateExitBreakdown({
-      corpBalance: endCorp,
-      costBasis: corpBasis,
-      paidInCapital: corpPaidInCapital,
-      pendingRealizedGain: endCorpPendingRealizedGain,
-      taxType: inputs.corporate.taxType,
-      liquidationTaxMode: liquidationMode,
-      shareholderCount: corpShareholderCount,
-      distributionYears: corpExitYears,
-      carryforwardLoss: endCorpCarryforwardLoss,
-    }).netValue;
+    const computeExitVal = !terminalExitOnly || idx === horizonYears - 1;
+    const endCorpLiquidationNetValue = computeExitVal
+      ? resolveCorporateExitBreakdown({
+          corpBalance: endCorp,
+          costBasis: corpBasis,
+          paidInCapital: corpPaidInCapital,
+          pendingRealizedGain: endCorpPendingRealizedGain,
+          taxType: inputs.corporate.taxType,
+          liquidationTaxMode: liquidationMode,
+          shareholderCount: corpShareholderCount,
+          distributionYears: corpExitYears,
+          carryforwardLoss: endCorpCarryforwardLoss,
+        }).netValue
+      : endCorp;
     const endPensionBal = Math.max(0, endIrp) + Math.max(0, endPersonalPension);
-    const endPersonalLiquidationNetValue = resolvePersonalExitNetWorth(
-      endTaxable,
-      taxableBasis,
-      overseasRatio,
-      endIrp,
-      endPersonalPension,
-      hasSpouse,
-      {
-        pensionSelfShare:
-          endPensionBal > 0
-            ? (Math.max(0, endIrp) * irpSelfShare() +
-                Math.max(0, endPersonalPension) * pensionSelfShare()) /
-              endPensionBal
-            : 1,
-        distributionYears: corpExitYears,
-        uncreditedPensionBasis,
-        krxTaxableGainRatio,
-      }
-    );
+    const endPersonalLiquidationNetValue = computeExitVal
+      ? resolvePersonalExitNetWorth(
+          endTaxable,
+          taxableBasis,
+          overseasRatio,
+          endIrp,
+          endPersonalPension,
+          hasSpouse,
+          {
+            pensionSelfShare:
+              endPensionBal > 0
+                ? (Math.max(0, endIrp) * irpSelfShare() +
+                    Math.max(0, endPersonalPension) * pensionSelfShare()) /
+                  endPensionBal
+                : 1,
+            distributionYears: corpExitYears,
+            uncreditedPensionBasis,
+            krxTaxableGainRatio,
+          }
+        )
+      : endTaxable + endPensionBal;
+    // 기말 ISA 청산 시 잔여 비과세 한도 초과 수익 9.9% 분리과세 반영 (5대 바스켓 세후 청산 대칭)
+    const endIsaLatentTax = computeExitVal
+      ? calculateIsaTax(Math.max(0, endIsa - isaBasis), false, isaRemainingExemptGain)
+      : 0;
+    const endIsaNet = Math.max(0, endIsa - endIsaLatentTax);
     // E-1: 고갈된 법인의 미납 이월 실현차익 법인세는 익년 가계가 부담할 부채이므로 순자산에서 차감
     const depletedCorpTaxLiability =
       endCorp === 0 && endCorpPendingRealizedGain > 0
         ? calculateCorporateTax(endCorpPendingRealizedGain, inputs.corporate.taxType)
         : 0;
     const endDisposableNetWorth =
-      endIsa +
+      endIsaNet +
       endPersonalLiquidationNetValue +
       endCorpLiquidationNetValue -
       depletedCorpTaxLiability;
@@ -1787,6 +2110,7 @@ export function runCanonicalLedger(
       personalHealthInsurance,
       personalPropertyTax,
       isHealthDependentEligible,
+      isSponsoredHealthDependent,
       dependentIncomeHeadroom,
       corpCorporateTax,
       corpPayrollTaxAndInsurance,
@@ -1810,6 +2134,9 @@ export function runCanonicalLedger(
       endDisposableNetWorth,
       accountingResidual,
     });
+    if (stopOnDepletion && !isEmployed && (endBookTotal <= 0 || unmetSpendingNeed > 10_000)) {
+      break;
+    }
   }
 
   const lastRow = rows[rows.length - 1];
@@ -1875,8 +2202,9 @@ export function runCanonicalLedger(
     allocIsa: rows[0]?.startIsa ?? 0,
     allocPersonalPension: rows[0]?.startPersonalPension ?? 0,
     allocTaxable: rows[0]?.startTaxable ?? 0,
-    allocCorporate: rows[0]?.startCorp ?? 0,
-    corporatePaidInCapital: rows[0]?.startCorp ?? 0,
+    allocCorporate: Math.max(0, (rows[0]?.startCorp ?? 0) - initialCorpTransferTax),
+    corporatePaidInCapital: Math.max(0, (rows[0]?.startCorp ?? 0) - initialCorpTransferTax),
+    initialCorpTransferTax,
     isaStrategySummary: '3년 의무보유 후 30년 만기 연장 (100세 영구 비과세/9.9% 분리과세 & 건보료 0원)',
   };
 
@@ -1899,5 +2227,6 @@ export function runCanonicalLedger(
     totalLifetimeTaxAndHealthSaved,
     totalUnmetSpendingNeed,
     maxAccountingResidualAbs,
+    peakCorpPaidInCapital,
   };
 }

@@ -94,6 +94,7 @@ export const REGIONAL_HEALTH_PROPERTY_GRADES: ReadonlyArray<readonly [number, nu
 ];
 export const REGIONAL_HEALTH_PROPERTY_TOP_POINTS = 2_341;
 export const WORKPLACE_NON_SALARY_INCOME_THRESHOLD = 20_000_000; // 보수외소득 월액보험료 기준 2,000만 원
+export const WORKPLACE_HEALTH_MAX_MONTHLY_PREMIUM_KRW = 9_183_480; // 2026 직장가입자 보수월액 보험료 상한(노사 합산, 근로자·사용자 각 4,591,740원, 장기요양 제외)
 export const DEPENDENT_INCOME_CAP = 20_000_000; // 피부양자 소득 상한 2,000만 원 (재산과표 5.4억 이하)
 export const DEPENDENT_HIGH_PROPERTY_INCOME_CAP = 10_000_000; // 재산과표 5.4억 초과 ~ 9억 이하 구간 피부양자 소득 상한 1,000만 원
 export const DEPENDENT_PROPERTY_TAX_BASE_CAP = 540_000_000; // 피부양자 재산 과표 5.4억
@@ -105,10 +106,14 @@ export const NATIONAL_PENSION_EARLY_MULTIPLIER = 0.70; // 60세 조기수령 (�
 export const NATIONAL_PENSION_NORMAL_MULTIPLIER = 1.00; // 65세 정상수령 (100%)
 export const NATIONAL_PENSION_DEFERRED_MULTIPLIER = 1.36; // 70세 연기수령 (연 +7.2% × 5년 = 136%)
 export const NATIONAL_PENSION_A_VALUE_MONTHLY = 3_193_511; // 2026년 국민연금 가입자 평균소득월액(A값)
+export const NATIONAL_PENSION_MAX_MONTHLY_INCOME_KRW = 6_370_000; // 국민연금 기준소득월액 상한(월 637만 원)
 export const NATIONAL_PENSION_2026_REFORM_EXEMPT_ADDITION = 2_000_000; // 2026.06.17 시행 정상·연기연금 감액 면제 추가 기준액 (+200만 원)
 export const NATIONAL_PENSION_RATE_TOTAL = 0.095; // 2026년 기준 합산 9.5% (근로자 4.75% + 사용자 4.75%)
 export const NATIONAL_PENSION_RATE_ANNUAL_STEP = 0.005; // 매년 +0.5%p 인상 (국민연금법 개정, 2026~2033)
 export const NATIONAL_PENSION_RATE_CAP = 0.13; // 2033년 이후 상한 13.0% (근로자 6.5% + 사용자 6.5%)
+
+// 8. 주택연금 누적 원리금 추정 이자율 (대출금리 + 연보증료 보수적 추정 연 4.0%)
+export const HOUSING_PENSION_ACCRUAL_RATE = 0.04;
 
 /**
  * 시뮬레이션 경과연수(idx: 0 = 2026년)에 따른 국민연금 총 보험료율(노사 합산) 산출

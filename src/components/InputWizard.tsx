@@ -204,6 +204,8 @@ export const InputWizard: React.FC<InputWizardProps> = ({
     return !isSymmetricWithIrpCap;
   });
 
+  const [step10CorpExpanded, setStep10CorpExpanded] = useState(false);
+
   const toggleDetail = (step: number) =>
     setOpenDetails((prev) => ({ ...prev, [step]: !prev[step] }));
 
@@ -289,6 +291,8 @@ export const InputWizard: React.FC<InputWizardProps> = ({
         asset: {
           ...inputs.asset,
           totalInvestment: def.asset.totalInvestment,
+          selfOwnershipPercent: def.asset.selfOwnershipPercent,
+          initialUnrealizedGainPercent: def.asset.initialUnrealizedGainPercent ?? 0,
           holdings: isDetailedPortfolio
             ? rebalanceHoldingsToTotal(inputs.asset.holdings ?? [], def.asset.totalInvestment)
             : inputs.asset.holdings,
@@ -436,10 +440,11 @@ export const InputWizard: React.FC<InputWizardProps> = ({
     {
       step: 3,
       title: '3. 현재 보유 일반 금융자산 규모',
-      primaryValue: `${formatKRW(inputs.asset.totalInvestment)}`,
-      detailText: `절세계좌 포함 현재 보유 전체 금융자산: ${formatKRW(currentLiquid)}`,
+      primaryValue: `${formatKRW(inputs.asset.totalInvestment)}${(inputs.asset.initialUnrealizedGainPercent ?? 0) > 0 ? ` (평가차익 ${inputs.asset.initialUnrealizedGainPercent}%)` : ''}`,
+      detailText: `절세계좌 포함 현재 보유 전체 금융자산: ${formatKRW(currentLiquid)}${(inputs.asset.initialUnrealizedGainPercent ?? 0) > 0 ? ` · 기보유 미실현 평가차익 ${inputs.asset.initialUnrealizedGainPercent}%` : ''}`,
       isDefault:
-        inputs.asset.totalInvestment === DEFAULT_SIMULATION_INPUTS.asset.totalInvestment,
+        inputs.asset.totalInvestment === DEFAULT_SIMULATION_INPUTS.asset.totalInvestment &&
+        (inputs.asset.initialUnrealizedGainPercent ?? 0) === 0,
     },
     {
       step: 4,
@@ -505,10 +510,12 @@ export const InputWizard: React.FC<InputWizardProps> = ({
       step: 9,
       title: '9. 거주 부동산 및 국민연금',
       primaryValue: `공시가 ${formatKRW(inputs.realEstate.officiallyAssessedValue)} · 연금 월 ${Math.round(((inputs.pension.expectedMonthlyPensionSelf || 0) + (hasSpouse ? inputs.pension.expectedMonthlyPensionSpouse || 0 : 0)) / 10_000).toLocaleString()}만원`,
-      detailText: `${inputs.realEstate.ownership === 'joint' ? '공동명의(50:50)' : '단독명의'} · ${RE_STRATEGY_LABELS[inputs.realEstate.transition?.strategy ?? 'keep']} · ${claimTimingLabel(inputs.pension.claimTimingSelf, inputs.pension.currentAgeSelf)}${inputs.pension.applyAdditionalPensionSelf || inputs.pension.applyAdditionalPensionSpouse ? ` · 추납 반영(본인 ${inputs.pension.applyAdditionalPensionSelf ? inputs.pension.additionalMonthsSelf : 0}개월/배우자 ${inputs.pension.applyAdditionalPensionSpouse ? inputs.pension.additionalMonthsSpouse : 0}개월)` : ''}`,
+      detailText: `${inputs.realEstate.ownership === 'joint' ? '공동명의(50:50)' : '단독명의'}${inputs.realEstate.hasDependentSponsor ? ' · 자녀 피부양자 등재 가능' : ''} · ${RE_STRATEGY_LABELS[inputs.realEstate.transition?.strategy ?? 'keep']} · ${claimTimingLabel(inputs.pension.claimTimingSelf, inputs.pension.currentAgeSelf)}${inputs.pension.applyAdditionalPensionSelf || inputs.pension.applyAdditionalPensionSpouse ? ` · 추납 반영(본인 ${inputs.pension.applyAdditionalPensionSelf ? inputs.pension.additionalMonthsSelf : 0}개월/배우자 ${inputs.pension.applyAdditionalPensionSpouse ? inputs.pension.additionalMonthsSpouse : 0}개월)` : ''}`,
       isDefault:
         inputs.realEstate.officiallyAssessedValue ===
           DEFAULT_SIMULATION_INPUTS.realEstate.officiallyAssessedValue &&
+        !inputs.realEstate.hasDependentSponsor &&
+        (inputs.realEstate.indexAssessedValueToInflation ?? true) &&
         inputs.pension.expectedMonthlyPensionSelf ===
           DEFAULT_SIMULATION_INPUTS.pension.expectedMonthlyPensionSelf &&
         !inputs.pension.applyAdditionalPensionSelf,
@@ -520,13 +527,14 @@ export const InputWizard: React.FC<InputWizardProps> = ({
         inputs.hybrid.useAutoOptimalRatio ?? true
           ? `자동 권고 (개인 ${recommendedPersonalRatio}% : 법인 ${100 - recommendedPersonalRatio}%)${isRecommendationDifferent ? ` · 수학적 r* 개인 ${optimalPersonalRatio}% 참고` : ''}`
           : `수동 배분 (개인 ${inputs.hybrid.personalRatio}% : 법인 ${inputs.hybrid.corporateRatio}%)`,
-      detailText: `${inputs.corporate.injectionTiming === 'retirement' ? '은퇴 D-Day 법인 설립·일괄 이전' : '지금부터 분할 적립'} · 등기임원 ${inputs.corporate.executiveCount}인 · 유지비 연 ${Math.round((inputs.corporate.annualFixedMaintenanceFee || 0) / 10_000)}만원 · ${inputs.corporate.taxType === 'transparent' ? `소규모 성실신고 법인(${CORP_TAX_PCT.transparent}%)` : `일반 법인(2억 이하 ${CORP_TAX_PCT.normalLow}%)`} · ${inputs.corporate.liquidationTaxMode === 'capital_return_exempt' ? '출자원금 비과세 선회수' : '단순 일괄과세'}`,
+      detailText: `${inputs.corporate.injectionTiming === 'retirement' ? '은퇴 D-Day 법인 설립·일괄 이전' : '지금부터 분할 적립'} · 등기임원 ${inputs.corporate.executiveCount}인 · 유지비 연 ${Math.round((inputs.corporate.annualFixedMaintenanceFee || 0) / 10_000)}만원${inputs.corporate.indexMaintenanceFeeToInflation ?? true ? '(물가연동)' : '(명목고정)'} · ${inputs.corporate.taxType === 'transparent' ? `소규모 성실신고 법인(${CORP_TAX_PCT.transparent}%)` : `일반 법인(2억 이하 ${CORP_TAX_PCT.normalLow}%)`} · ${inputs.corporate.liquidationTaxMode === 'capital_return_exempt' ? '출자원금 비과세 선회수' : '단순 일괄과세'}`,
       isDefault:
         (inputs.hybrid.useAutoOptimalRatio ?? true) &&
         (inputs.corporate.injectionTiming ?? 'now') === 'now' &&
         inputs.corporate.executiveCount === DEFAULT_SIMULATION_INPUTS.corporate.executiveCount &&
         inputs.corporate.annualFixedMaintenanceFee ===
-          DEFAULT_SIMULATION_INPUTS.corporate.annualFixedMaintenanceFee,
+          DEFAULT_SIMULATION_INPUTS.corporate.annualFixedMaintenanceFee &&
+        (inputs.corporate.indexMaintenanceFeeToInflation ?? true),
     },
   ];
 
@@ -1034,6 +1042,94 @@ export const InputWizard: React.FC<InputWizardProps> = ({
                     )}
                   </div>
                 )}
+
+                <div className="dock-subgrid" style={{ marginTop: 14 }}>
+                  <div className="dock-label-row">
+                    <span className="dock-label">
+                      기보유 미실현 평가차익 비중 (0% ~ 90% · 현재 {inputs.asset.initialUnrealizedGainPercent ?? 0}%)
+                    </span>
+                  </div>
+                  <div className="wizard-preset-pills" style={{ marginTop: 6, marginBottom: 8 }}>
+                    {[0, 20, 40, 60].map((pct) => (
+                      <button
+                        key={pct}
+                        type="button"
+                        className={`wizard-preset-btn ${(inputs.asset.initialUnrealizedGainPercent ?? 0) === pct ? 'is-active-preset' : ''}`}
+                        onClick={() =>
+                          onChange({
+                            ...inputs,
+                            asset: {
+                              ...inputs.asset,
+                              initialUnrealizedGainPercent: pct,
+                            },
+                          })
+                        }
+                      >
+                        {pct}%{pct === 0 ? ' (전액 원금)' : ''}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="dock-row-2col">
+                    <label className="dock-field">
+                      <span className="dock-label">평가차익 비중 직접 입력 (소수점 지원)</span>
+                      <div className="dock-input-unit">
+                        <input
+                          type="number"
+                          min={0}
+                          max={90}
+                          step={0.5}
+                          aria-label="기보유 미실현 평가차익 비중(%)"
+                          value={inputs.asset.initialUnrealizedGainPercent ?? 0}
+                          onChange={(e) => {
+                            const parsed = Number(e.target.value);
+                            const clamped = Number.isFinite(parsed)
+                              ? Math.min(90, Math.max(0, parsed))
+                              : 0;
+                            onChange({
+                              ...inputs,
+                              asset: {
+                                ...inputs.asset,
+                                initialUnrealizedGainPercent: clamped,
+                              },
+                            });
+                          }}
+                        />
+                        <span>%</span>
+                      </div>
+                    </label>
+                    <div className="wizard-Context-pill-box num">
+                      <span>추정 내재 평가차익 (매도·법인 이전 시 과세 대상)</span>
+                      <strong>
+                        {formatKRW(
+                          Math.round(
+                            inputs.asset.totalInvestment *
+                              ((inputs.asset.initialUnrealizedGainPercent ?? 0) / 100)
+                          )
+                        )}
+                      </strong>
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    className="wizard-range-slider"
+                    min={0}
+                    max={90}
+                    step={5}
+                    value={Math.min(90, Math.max(0, inputs.asset.initialUnrealizedGainPercent ?? 0))}
+                    onChange={(e) =>
+                      onChange({
+                        ...inputs,
+                        asset: {
+                          ...inputs.asset,
+                          initialUnrealizedGainPercent: Number(e.target.value),
+                        },
+                      })
+                    }
+                  />
+                  <div className="wizard-default-note" style={{ marginTop: 6 }}>
+                    💡 기존 보유 주식을 현금화해 가족법인으로 이전하거나 은퇴 후 매도할 때, 평가차익 비중에 대해 해외주식 양도세(22%, 공제 후)와 국내 과세형 ETF 종합소득 누진세를 즉시 정산합니다.
+                  </div>
+                </div>
               </div>
             )}
 
@@ -2421,6 +2517,30 @@ export const InputWizard: React.FC<InputWizardProps> = ({
                   </div>
                 )}
 
+                <div className="dock-field" style={{ marginTop: 12 }}>
+                  <label className="dock-checkbox-label" style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(inputs.realEstate.hasDependentSponsor)}
+                      onChange={(e) =>
+                        onChange({
+                          ...inputs,
+                          realEstate: {
+                            ...inputs.realEstate,
+                            hasDependentSponsor: e.target.checked,
+                          },
+                        })
+                      }
+                    />
+                    <span className="dock-label" style={{ fontWeight: 600 }}>
+                      직장가입자 자녀(가족) 건강보험 피부양자 등재 가능
+                    </span>
+                  </label>
+                  <div className="wizard-default-note" style={{ marginTop: 4 }}>
+                    인별 재산과표 5.4억 이하 · 연소득 2,000만 원 이하(5.4~9억 구간 연 1,000만 원 이하) 충족 연도는 은퇴 후 지역건강보험료 <strong>0원</strong>으로 면제됩니다. (초과 시 자동 탈락·지역부과 전환)
+                  </div>
+                </div>
+
                 <div className="dock-row-2col" style={{ marginTop: 12 }}>
                   <label className="dock-field">
                     <div className="dock-label-row">
@@ -2593,171 +2713,213 @@ export const InputWizard: React.FC<InputWizardProps> = ({
                   </div>
                 )}
 
-                <div className="step-detail-stack" style={{ marginTop: 14 }}>
-                  <div className="dock-field">
-                    <span className="dock-label">가족법인 설립 · 자금 투입 시점</span>
-                    <div
-                      className="view-mode-segmented"
-                      role="group"
-                      aria-label="가족법인 설립 및 자금 투입 시점 선택"
-                      style={{ width: '100%', display: 'grid', gridTemplateColumns: '1fr 1fr' }}
-                    >
-                      <button
-                        type="button"
-                        className={
-                          (inputs.corporate.injectionTiming ?? 'now') === 'now' ? 'active' : ''
-                        }
-                        onClick={() =>
-                          onChange({
-                            ...inputs,
-                            corporate: {
-                              ...inputs.corporate,
-                              injectionTiming: 'now',
-                            },
-                          })
-                        }
-                      >
-                        지금(재직 중)부터 개인·법인 분할 적립 (기본)
-                      </button>
-                      <button
-                        type="button"
-                        className={
-                          inputs.corporate.injectionTiming === 'retirement' ? 'active' : ''
-                        }
-                        onClick={() =>
-                          onChange({
-                            ...inputs,
-                            corporate: {
-                              ...inputs.corporate,
-                              injectionTiming: 'retirement',
-                            },
-                          })
-                        }
-                      >
-                        은퇴 시점(D-Day)에 법인 설립·일괄 이전 (재직 중 전액 일반계좌 운용)
-                      </button>
-                    </div>
-                    {inputs.corporate.injectionTiming === 'retirement' && (
-                      <div className="dock-mode-banner num" role="note" style={{ marginTop: 8 }}>
-                        ⚠️ <strong>은퇴 D-Day 일괄 이전 세무 안내:</strong> 재직 중 일반계좌에 적립된 해외직투·과세형 국내상장 ETF를 은퇴 D-Day에 매도해 법인에 출자할 때 양도소득세(22%) 또는 배당소득세(15.4%)가 1회 정산된 후 세후 순액이 법인 가수금으로 이체됩니다.
-                      </div>
-                    )}
-                  </div>
+                {(() => {
+                  const isPersonalOnlyActive = activePersonalRatio === 100;
+                  const showCorpDetailStack = !isPersonalOnlyActive || step10CorpExpanded;
+                  const loanStatus =
+                    plan.shareholderLoanStatus ?? plan.estateDiagnostic?.shareholderLoanStatus;
+                  return (
+                    <>
+                      {isPersonalOnlyActive && (
+                        <div className="wizard-corp-disclosure-bar" style={{ marginTop: 14 }}>
+                          <button
+                            type="button"
+                            className={`wizard-corp-disclosure-btn ${step10CorpExpanded ? 'open' : ''}`}
+                            aria-expanded={step10CorpExpanded}
+                            onClick={() => setStep10CorpExpanded((v) => !v)}
+                          >
+                            <span>
+                              법인 상세 운용 조건 (설립 시점 · 임원 수 · 가수금 · 성실신고 · 청산과세)
+                              <em className="wizard-corp-disclosure-hint">
+                                현재 개인 100% 권고 중 — 법인 가정 비교 시에만 펼치세요
+                              </em>
+                            </span>
+                            <strong>{step10CorpExpanded ? '접기 ▲' : '펼치기 ▼'}</strong>
+                          </button>
+                        </div>
+                      )}
 
-                  <label className="dock-field">
-                    <span className="dock-label">
-                      가족법인 등기임원 수 <FieldHelpBadge helpKey="corpExecutiveCount" />
-                    </span>
-                    <select
-                      value={inputs.corporate.executiveCount}
-                      onChange={(e) =>
-                        onChange({
-                          ...inputs,
-                          corporate: {
-                            ...inputs.corporate,
-                            executiveCount: Number(e.target.value) === 1 ? 1 : 2,
-                          },
-                        })
-                      }
-                    >
-                      <option value={1}>1인 단독 임원 (배우자 직장건보 피부양자 등재)</option>
-                      <option value={2}>부부 2인 공동 임원 (급여 소득세 과표 분산)</option>
-                    </select>
-                  </label>
+                      {showCorpDetailStack && (
+                        <div className="step-detail-stack" style={{ marginTop: 14 }}>
+                          <div className="dock-field">
+                            <span className="dock-label">가족법인 설립 · 자금 투입 시점</span>
+                            <div
+                              className="view-mode-segmented"
+                              role="group"
+                              aria-label="가족법인 설립 및 자금 투입 시점 선택"
+                              style={{ width: '100%', display: 'grid', gridTemplateColumns: '1fr 1fr' }}
+                            >
+                              <button
+                                type="button"
+                                className={
+                                  (inputs.corporate.injectionTiming ?? 'now') === 'now' ? 'active' : ''
+                                }
+                                onClick={() =>
+                                  onChange({
+                                    ...inputs,
+                                    corporate: {
+                                      ...inputs.corporate,
+                                      injectionTiming: 'now',
+                                    },
+                                  })
+                                }
+                              >
+                                지금(재직 중)부터 개인·법인 분할 적립 (기본)
+                              </button>
+                              <button
+                                type="button"
+                                className={
+                                  inputs.corporate.injectionTiming === 'retirement' ? 'active' : ''
+                                }
+                                onClick={() =>
+                                  onChange({
+                                    ...inputs,
+                                    corporate: {
+                                      ...inputs.corporate,
+                                      injectionTiming: 'retirement',
+                                    },
+                                  })
+                                }
+                              >
+                                은퇴 시점(D-Day)에 법인 설립·일괄 이전 (재직 중 전액 일반계좌 운용)
+                              </button>
+                            </div>
+                            {inputs.corporate.injectionTiming === 'retirement' && (
+                              <div className="dock-mode-banner num" role="note" style={{ marginTop: 8 }}>
+                                ⚠️ <strong>은퇴 D-Day 일괄 이전 세무 안내:</strong> 재직 중 일반계좌에 적립된 해외직투·과세형 국내상장 ETF를 은퇴 D-Day에 매도해 법인에 출자할 때 양도소득세(22%) 또는 배당소득세(15.4%)가 1회 정산된 후 세후 순액이 법인 가수금으로 이체됩니다.
+                              </div>
+                            )}
+                          </div>
 
-                  <div className="dock-field" style={{ marginTop: 14 }}>
-                    <span className="dock-label">법인 자금 투입 구조 (설립 및 자금 조달)</span>
-                    <div
-                      className="view-mode-segmented"
-                      role="group"
-                      aria-label="법인 자금 투입 구조"
-                      style={{ width: '100%', display: 'grid', gridTemplateColumns: '1fr 1fr' }}
-                    >
-                      <button
-                        type="button"
-                        className={(inputs.corporate.fundingStructure ?? 'shareholder_loan') === 'shareholder_loan' ? 'active' : ''}
-                        onClick={() =>
-                          onChange({
-                            ...inputs,
-                            corporate: {
-                              ...inputs.corporate,
-                              fundingStructure: 'shareholder_loan',
-                            },
-                          })
-                        }
-                      >
-                        주주 가수금 대여 (등록세 0원 · 권장)
-                      </button>
-                      <button
-                        type="button"
-                        className={inputs.corporate.fundingStructure === 'capital_stock' ? 'active' : ''}
-                        onClick={() =>
-                          onChange({
-                            ...inputs,
-                            corporate: {
-                              ...inputs.corporate,
-                              fundingStructure: 'capital_stock',
-                            },
-                          })
-                        }
-                      >
-                        납입자본금 출자 (등록세 0.48% + 감자 필요)
-                      </button>
-                    </div>
-                    {plan.estateDiagnostic?.shareholderLoanSafeHarborNote && (
-                      <div className="wizard-default-note" style={{ marginTop: 6 }}>
-                        💡 {plan.estateDiagnostic.shareholderLoanSafeHarborNote}
-                      </div>
-                    )}
-                  </div>
+                          <label className="dock-field">
+                            <span className="dock-label">
+                              가족법인 등기임원 수 <FieldHelpBadge helpKey="corpExecutiveCount" />
+                            </span>
+                            <select
+                              value={inputs.corporate.executiveCount}
+                              onChange={(e) =>
+                                onChange({
+                                  ...inputs,
+                                  corporate: {
+                                    ...inputs.corporate,
+                                    executiveCount: Number(e.target.value) === 1 ? 1 : 2,
+                                  },
+                                })
+                              }
+                            >
+                              <option value={1}>1인 단독 임원 (배우자 직장건보 피부양자 등재)</option>
+                              <option value={2}>부부 2인 공동 임원 (급여 소득세 과표 분산)</option>
+                            </select>
+                          </label>
 
-                  <div className="dock-field" style={{ marginTop: 12 }}>
-                    <span className="dock-label">100세 기말 평가 기준 (최적화 목적함수)</span>
-                    <div
-                      className="view-mode-segmented"
-                      role="group"
-                      aria-label="100세 기말 평가 기준"
-                      style={{ width: '100%', display: 'grid', gridTemplateColumns: '1fr 1fr' }}
-                    >
-                      <button
-                        type="button"
-                        className={(inputs.corporate.terminalValuationMode ?? 'liquidation') === 'liquidation' ? 'active' : ''}
-                        onClick={() =>
-                          onChange({
-                            ...inputs,
-                            corporate: {
-                              ...inputs.corporate,
-                              terminalValuationMode: 'liquidation',
-                            },
-                          })
-                        }
-                      >
-                        100세 청산 가처분 순자산 기준 (기본)
-                      </button>
-                      <button
-                        type="button"
-                        className={inputs.corporate.terminalValuationMode === 'inheritance' ? 'active' : ''}
-                        onClick={() =>
-                          onChange({
-                            ...inputs,
-                            corporate: {
-                              ...inputs.corporate,
-                              terminalValuationMode: 'inheritance',
-                            },
-                          })
-                        }
-                      >
-                        100세 상속세 차감 순상속재산 기준
-                      </button>
-                    </div>
-                  </div>
+                          <div className="dock-field" style={{ marginTop: 14 }}>
+                            <span className="dock-label">법인 자금 투입 구조 (설립 및 자금 조달)</span>
+                            <div
+                              className="view-mode-segmented"
+                              role="group"
+                              aria-label="법인 자금 투입 구조"
+                              style={{ width: '100%', display: 'grid', gridTemplateColumns: '1fr 1fr' }}
+                            >
+                              <button
+                                type="button"
+                                className={(inputs.corporate.fundingStructure ?? 'shareholder_loan') === 'shareholder_loan' ? 'active' : ''}
+                                onClick={() =>
+                                  onChange({
+                                    ...inputs,
+                                    corporate: {
+                                      ...inputs.corporate,
+                                      fundingStructure: 'shareholder_loan',
+                                    },
+                                  })
+                                }
+                              >
+                                주주 가수금 대여 (부부 100% 주주 전제 · 등록세 0원)
+                              </button>
+                              <button
+                                type="button"
+                                className={inputs.corporate.fundingStructure === 'capital_stock' ? 'active' : ''}
+                                onClick={() =>
+                                  onChange({
+                                    ...inputs,
+                                    corporate: {
+                                      ...inputs.corporate,
+                                      fundingStructure: 'capital_stock',
+                                    },
+                                  })
+                                }
+                              >
+                                납입자본금 출자 (등록세 0.48% + 감자 필요)
+                              </button>
+                            </div>
+                            {loanStatus?.exceedsSafeHarbor ? (
+                              <div className="wizard-loan-warning-box num" role="alert" style={{ marginTop: 8 }}>
+                                <strong>
+                                  ⚠️ 가수금 원금 2.17억 원 초과 주의 — 생애 최대 원금 {formatKRW(loanStatus.maxPrincipal)} · 연 4.6% 적정이자 연 약 {formatKRW(loanStatus.annualDeemedInterest)}
+                                </strong>
+                                <p>
+                                  부부 100% 주주 전제에서는 무이자 대여가 일반적으로 증여의제 대상은 아니나, 자녀 지분이 참여하면 상증세법 §45의5에 따라 적정이자(연 1,000만 원 이상)에 증여세가 과세될 수 있습니다. 다운사이징 법인 유입분까지 포함한 누적 원금을 기준으로 세무사와 대여·이자 약정을 사전 점검하세요.
+                                </p>
+                              </div>
+                            ) : (
+                              plan.estateDiagnostic?.shareholderLoanSafeHarborNote && (
+                                <div className="wizard-default-note" style={{ marginTop: 6 }}>
+                                  💡 {plan.estateDiagnostic.shareholderLoanSafeHarborNote}
+                                </div>
+                              )
+                            )}
+                          </div>
 
-                  <PrecisionTuners
-                    group="D"
-                    inputs={inputs}
-                    onChange={onChange}
-                  />
-                </div>
+                          <div className="dock-field" style={{ marginTop: 12 }}>
+                            <span className="dock-label">100세 기말 평가 기준 (최적화 목적함수)</span>
+                            <div
+                              className="view-mode-segmented"
+                              role="group"
+                              aria-label="100세 기말 평가 기준"
+                              style={{ width: '100%', display: 'grid', gridTemplateColumns: '1fr 1fr' }}
+                            >
+                              <button
+                                type="button"
+                                className={(inputs.corporate.terminalValuationMode ?? 'liquidation') === 'liquidation' ? 'active' : ''}
+                                onClick={() =>
+                                  onChange({
+                                    ...inputs,
+                                    corporate: {
+                                      ...inputs.corporate,
+                                      terminalValuationMode: 'liquidation',
+                                    },
+                                  })
+                                }
+                              >
+                                100세 청산 가처분 순자산 기준 (기본)
+                              </button>
+                              <button
+                                type="button"
+                                className={inputs.corporate.terminalValuationMode === 'inheritance' ? 'active' : ''}
+                                onClick={() =>
+                                  onChange({
+                                    ...inputs,
+                                    corporate: {
+                                      ...inputs.corporate,
+                                      terminalValuationMode: 'inheritance',
+                                    },
+                                  })
+                                }
+                              >
+                                100세 상속세 차감 순상속재산 기준
+                              </button>
+                            </div>
+                          </div>
+
+                          <PrecisionTuners
+                            group="D"
+                            inputs={inputs}
+                            onChange={onChange}
+                          />
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             )}
           </div>

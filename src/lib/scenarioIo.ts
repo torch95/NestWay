@@ -43,13 +43,26 @@ const HOLDING_TEMPLATE: EtfHolding = {
 };
 
 const SECTION_TEMPLATES: Record<keyof SimulationInputs, Record<string, unknown>> = {
-  asset: { ...DEFAULT_SIMULATION_INPUTS.asset, selfOwnershipPercent: 50, returnShiftPct: 0 },
-  realEstate: { ...DEFAULT_SIMULATION_INPUTS.realEstate },
+  asset: {
+    ...DEFAULT_SIMULATION_INPUTS.asset,
+    selfOwnershipPercent: 50,
+    initialUnrealizedGainPercent: 0,
+    returnShiftPct: 0,
+  },
+  realEstate: {
+    ...DEFAULT_SIMULATION_INPUTS.realEstate,
+    indexAssessedValueToInflation: true,
+    hasDependentSponsor: false,
+  },
   cashflow: {
     ...DEFAULT_SIMULATION_INPUTS.cashflow,
     activeSeniorConfig: { ...DEFAULT_ACTIVE_SENIOR_CONFIG },
   },
-  corporate: { ...DEFAULT_SIMULATION_INPUTS.corporate, injectionTiming: 'now' },
+  corporate: {
+    ...DEFAULT_SIMULATION_INPUTS.corporate,
+    injectionTiming: 'now',
+    indexMaintenanceFeeToInflation: true,
+  },
   pension: { ...DEFAULT_SIMULATION_INPUTS.pension },
   accounts: { ...DEFAULT_SIMULATION_INPUTS.accounts },
   transition: { ...DEFAULT_SIMULATION_INPUTS.transition, serviceYears: 30, spouseServiceYears: 30 },
@@ -94,6 +107,9 @@ function sanitizeRecord(src: Record<string, unknown>, tmpl: Record<string, unkno
         out[key] = val === 1 ? 1 : 2;
       } else if (key === 'currentAgeSelf' || key === 'currentAgeSpouse' || key === 'targetRetirementAgeSelf') {
         out[key] = Math.min(99, Math.max(20, Math.round(val)));
+      } else if (key === 'initialUnrealizedGainPercent') {
+        // 소수점 평가차익 비중(예: 33.5%)을 반올림 없이 보존 (0~90 클램프)
+        out[key] = Math.min(90, Math.max(0, val));
       } else {
         out[key] = val;
       }

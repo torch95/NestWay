@@ -43,6 +43,8 @@ export interface BasicAssetInputs {
   holdings?: EtfHolding[];
   /** 부부 일반금융자산 본인 명의 비중(%, 0~100, 기본 50). 해외주식 250만 인별 공제 및 배당·건보 인별 귀속에 반영 */
   selfOwnershipPercent?: number;
+  /** 기보유 일반금융자산 중 미실현 평가차익 비중(%, 0~90, 기본 0). 법인 이전·매도 시 내재 양도·배당세 정산에 반영 */
+  initialUnrealizedGainPercent?: number;
   /** 수익률 시나리오 시프트(%p). 커널이 5대 계좌 연 수익률에 동일 가산. UI 선택지 −3 / 0 / +3, 기본 0 */
   returnShiftPct?: number;
   /** 연도별 수익률 충격 경로(%p, index 0 = 현재 연도). 몬테카를로 전용(UI 미노출) — returnShiftPct 위에 해당 연도에만 가산 */
@@ -74,6 +76,10 @@ export interface RealEstateInputs {
   apply2024HealthReform?: boolean;
   /** 은퇴기 주택 보유세(재산세 + 종합부동산세) 연차 반영 여부 (기본 true) */
   includePropertyTax?: boolean;
+  /** 자가 거주주택 공시가격 매년 물가상승률 연동 여부 (기본 true; 전세보증금은 반환채권으로 명목 고정) */
+  indexAssessedValueToInflation?: boolean;
+  /** 직장가입자 자녀(가족) 건강보험 피부양자 등재 가능 여부 (기본 false; 인별 소득·재산 요건 충족 시 지역건보료 면제) */
+  hasDependentSponsor?: boolean;
   transition?: RealEstateTransitionConfig;
 }
 
@@ -106,6 +112,8 @@ export interface CorporateInputs {
   executiveCount: 1 | 2;
   executiveSalaryMonthly?: number;
   annualFixedMaintenanceFee: number;
+  /** 연간 법인 기장·유지 고정비 물가상승률 연동 여부 (기본 true) */
+  indexMaintenanceFeeToInflation?: boolean;
   taxType: CorporateTaxType;
   customCorporateTaxRate: number;
   taxRecognitionMode: TaxRecognitionMode;
@@ -306,6 +314,8 @@ export interface DayOneBlueprint {
   allocTaxable: number;
   allocCorporate: number;
   corporatePaidInCapital: number;
+  /** Day-0 법인 이전 시 정산된 기보유 미실현 평가차익 양도·배당세 (즉시 이전 시 법인 초기 자본에서 차감) */
+  initialCorpTransferTax?: number;
   isaStrategySummary: string;
 }
 
@@ -361,6 +371,8 @@ export interface CanonicalYearRow {
   /** 은퇴기 주택 보유세(재산세 + 종합부동산세, 재직기 0원) — B4 불변식 보존을 위해 taxPublicAndDiv와 분리 계상 */
   personalPropertyTax: number;
   isHealthDependentEligible: boolean;
+  /** 직장가입자 자녀(가족) 피부양자 등재로 당해 지역건보료 전액 면제(0원) 여부 */
+  isSponsoredHealthDependent?: boolean;
   /** 피부양자 자격 유지를 위한 잔여 소득 한도 (초과 시 음수 또는 0) */
   dependentIncomeHeadroom?: number;
   corpCorporateTax: number;
@@ -414,6 +426,8 @@ export interface CanonicalLedgerRunResult {
   totalLifetimeTaxAndHealthSaved: number;
   totalUnmetSpendingNeed: number;
   maxAccountingResidualAbs: number;
+  /** 다운사이징 유입 등을 포함한 생애 최대 법인 출자원금(가수금) 원금 */
+  peakCorpPaidInCapital?: number;
 }
 
 export interface AllocationCurvePoint {
@@ -592,7 +606,17 @@ export interface OptimizationMasterPlan {
   recommendation: AllocationRecommendation;
   /** 상속세 및 가업·지분승계 진단 (상증세법 §21·§22·§26·§53) */
   estateDiagnostic: EstateAndGiftDiagnostic;
+  /** 주주 가수금 대여 정량 진단 (상증세법 §45의5 연 4.6% 적정이자 · 2.17억 임계 판정) */
+  shareholderLoanStatus?: ShareholderLoanStatus;
   computeTimeMs: number;
+}
+
+export interface ShareholderLoanStatus {
+  isShareholderLoan: boolean;
+  maxPrincipal: number;
+  safeHarborPrincipal: number;
+  exceedsSafeHarbor: boolean;
+  annualDeemedInterest: number;
 }
 
 export interface EstateTaxStrategyMetric {
@@ -613,6 +637,7 @@ export interface EstateAndGiftDiagnostic {
   activeEstate: EstateTaxStrategyMetric;
   spousalGiftCarryoverNote: string | null; // 소득세법 §97의2 & 상증세법 §53 안내 (명의 편중 시)
   shareholderLoanSafeHarborNote: string | null; // 상증세법 §45의5 적정이자 증여의제 안내
+  shareholderLoanStatus?: ShareholderLoanStatus;
 }
 
 export interface AllocationRecommendation {
