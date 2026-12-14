@@ -790,10 +790,9 @@ check(
     // B6: 개시연령은 출생연도별 법정연령(엔진 claimStartAge)으로 표기
     (wizardSrc.match(/세 정상수령 기준 월액 · 현재가치/g) ?? []).length === 2 &&
     precisionTunersSrc.includes('케어기(78세+) 월 간병·의료 추가비 (현재가치 · {inputs.pension.currentAgeSelf}세부터 물가연동)') &&
-    !controlDockSrc.includes('매년 물가상승률에 연동되어 법인 계좌에서 차감') &&
-    controlDockSrc.includes('입력한 금액(명목, 물가 미연동)이 매년 법인 계좌에서 차감') &&
+    controlDockSrc.includes('기본값: 매년 물가상승률 연동, 체크 해제 시 명목 고정') &&
     lens2Src.split(realNominalTag).length - 1 === 2,
-  'v1.2.14 T4: Step 2 nominal first-year pill, 현재가치 labels on pension/care inputs, nominal maintenance-fee help (D1-B), and 실질·현재가치/명목 tags on waterfall + ledger titles',
+  'v1.2.14 T4: Step 2 nominal first-year pill, 현재가치 labels on pension/care inputs, CPI-toggleable maintenance-fee help, and 실질·현재가치/명목 tags on waterfall + ledger titles',
 );
 
 // 30-a. Step 2 은퇴 첫해 pill은 엔진과 같은 지출 곡선(getMonthlyLivingExpenseForAge)을 써야 함 — 액티브 시니어 모드에서 +25%를 빠뜨리면 640만 vs 엔진 800만
@@ -1708,8 +1707,33 @@ check(
   );
 }
 
+// 40. Engine & UX Refinement UI Parity: Step 3 미실현 평가차익, Step 9 자녀 피부양자 & 공시가 물가연동 & 주택연금 명목 명시,
+//     Step 10 소프트 디스클로저 & 부부 100% 주주 전제 & 가수금 정량 경고 & 기장료 물가연동, ActionGuideView Day-0 이전세, Lens2 툴팁
+{
+  const cssRefine = fs.readFileSync('src/styles.css', 'utf-8');
+  const actionGuideSrcRefine = fs.readFileSync('src/components/ActionGuideView.tsx', 'utf-8');
+  check(
+    wizardSrc.includes('기보유 미실현 평가차익 비중') &&
+      wizardSrc.includes('initialUnrealizedGainPercent') &&
+      wizardSrc.includes('직장가입자 자녀(가족) 건강보험 피부양자 등재 가능') &&
+      wizardSrc.includes('hasDependentSponsor') &&
+      wizardSrc.includes('wizard-corp-disclosure-btn') &&
+      wizardSrc.includes('주주 가수금 대여 (부부 100% 주주 전제 · 등록세 0원)') &&
+      wizardSrc.includes('wizard-loan-warning-box') &&
+      precisionTunersSrc.includes('indexAssessedValueToInflation') &&
+      precisionTunersSrc.includes('주택연금 예상 월수령액 (비과세 · 명목 정액, 물가 미연동)') &&
+      precisionTunersSrc.includes('indexMaintenanceFeeToInflation') &&
+      actionGuideSrcRefine.includes('initialCorpTransferTax') &&
+      lens2Src.includes('isSponsoredHealthDependent') &&
+      !lens2Src.includes('직장건보·고용보험만 부과') &&
+      cssRefine.includes('.wizard-corp-disclosure-btn') &&
+      cssRefine.includes('.wizard-loan-warning-box'),
+    'Engine & UX Refinement: Step 3 gain ratio, Step 9 dependent sponsor & CPI toggles, Step 10 soft disclosure & loan warning, ActionGuideView transfer tax, and Lens2 tooltips must be wired',
+  );
+}
+
 console.log(
-  `✅ PASS: uiParity.test.ts (${verifiedModes} preset/mode combinations verified for 0-Won UI parity, InputWizard [입력 1~5], ActionGuideView [출력 1~2], Tab 2 & Tab 3 invariants, Step 6/7 split return slides, Method B dual-scope ETF builder, spouseExpectedSeverancePay, Phase A~D, CSS polish & Tab 3 Doc Update v1.2.5~v1.2.23)`,
+  `✅ PASS: uiParity.test.ts (${verifiedModes} preset/mode combinations verified for 0-Won UI parity, InputWizard [입력 1~5], ActionGuideView [출력 1~2], Tab 2 & Tab 3 invariants, Step 6/7 split return slides, Method B dual-scope ETF builder, spouseExpectedSeverancePay, Phase A~D, CSS polish & Engine/UX Refinement)`,
 );
 
 

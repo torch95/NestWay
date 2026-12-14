@@ -502,5 +502,22 @@ check(
   check(t5 === 87_300_000, `Batch 2 5억 과표 상증세 87.3백만 원 (실측 ${t5})`);
 }
 
-console.log('✅ PASS: taxAndHealth.test.ts (77 assertions passed)');
+// 18. Engine refinement: 국민연금 기준소득월액 상한(637만/월) 및 직장건보 보수월액 상한 반영 검증
+{
+  const payAtCap = solveExecutivePayroll(7_000_000, 1, 50, 0);
+  const payAboveCap = solveExecutivePayroll(12_000_000, 1, 50, 0);
+  const pensionOnlyAtCap = payAtCap.annualEmployerInsurance - Math.round(payAtCap.annualWorkplaceHealthInsTotal / 2);
+  const pensionOnlyAboveCap = payAboveCap.annualEmployerInsurance - Math.round(payAboveCap.annualWorkplaceHealthInsTotal / 2);
+  check(
+    Math.abs(pensionOnlyAtCap - pensionOnlyAboveCap) <= 12,
+    `월 보수 637만 원 초과 시 국민연금 보험료는 상한(637만/월)에 고정되어야 함 (${pensionOnlyAtCap} vs ${pensionOnlyAboveCap})`
+  );
+  const expectedCapPension = Math.round(6_370_000 * 12 * 0.0475);
+  check(
+    Math.abs(pensionOnlyAboveCap - expectedCapPension) <= 12,
+    `2026 국민연금 상한 사용자부담(4.75%) = ${expectedCapPension}원 (실측 ${pensionOnlyAboveCap})`
+  );
+}
+
+console.log('✅ PASS: taxAndHealth.test.ts (79 assertions passed)');
 

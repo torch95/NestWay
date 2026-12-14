@@ -24,6 +24,7 @@ import {
   JONGBU_DEDUCTION_SINGLE_1HOME,
   LEGACY_PROPERTY_BASIC_DEDUCTION,
   NATIONAL_PENSION_EXEMPT_AGE,
+  NATIONAL_PENSION_MAX_MONTHLY_INCOME_KRW,
   getNationalPensionRateEmployee,
   OVERSEAS_CAPITAL_GAINS_TAX_RATE,
   OVERSEAS_STOCK_BASIC_DEDUCTION,
@@ -41,6 +42,7 @@ import {
   REGIONAL_HEALTH_PROPERTY_GRADES,
   REGIONAL_HEALTH_PROPERTY_TOP_POINTS,
   REGIONAL_INCOME_MIN_ASSESSABLE_ANNUAL_KRW,
+  WORKPLACE_HEALTH_MAX_MONTHLY_PREMIUM_KRW,
   WORKPLACE_NON_SALARY_INCOME_THRESHOLD,
 } from './constants';
 import type { CorporateTaxType, OwnershipType } from './types';
@@ -813,13 +815,26 @@ export function solveExecutivePayroll(
   const cached = executivePayrollCache.get(cacheKey);
   if (cached) return cached;
 
-  const healthEmployeeRate = EFFECTIVE_HEALTH_INSURANCE_RATE / 2; // ~4.004%
+  const healthEmployeeRate = EFFECTIVE_HEALTH_INSURANCE_RATE / 2; // ~4.067%
   // 대표이사·등기임원은 근로기준법상 근로자가 아니므로 고용보험·산재보험 적용 제외 — 국민연금·건강보험만 사업장가입
-  const employeeInsRate = pensionRate + healthEmployeeRate;
-  const employerInsRate = pensionRate + healthEmployeeRate;
+  // 국민연금 기준소득월액 상한(월 637만 원) 및 직장건보 보수월액 상한(노사 합산 월 918.3만 원 + 장기요양) 반영
+  const pensionMaxAnnualBase = NATIONAL_PENSION_MAX_MONTHLY_INCOME_KRW * 12;
+  const healthEmployeeMaxAnnual =
+    Math.round((WORKPLACE_HEALTH_MAX_MONTHLY_PREMIUM_KRW / 2) * (1 + LONG_TERM_CARE_INSURANCE_RATIO)) *
+    12;
+
+  const computeInsForGross = (annualGross: number) => {
+    const pensionEmp = Math.round(Math.min(annualGross, pensionMaxAnnualBase) * pensionRate);
+    const healthEmp = Math.min(healthEmployeeMaxAnnual, Math.round(annualGross * healthEmployeeRate));
+    return {
+      empIns: pensionEmp + healthEmp,
+      employerIns: pensionEmp + healthEmp,
+      healthTotal: healthEmp * 2,
+    };
+  };
 
   const computeNetForGross = (annualGross: number) => {
-    const empIns = Math.round(annualGross * employeeInsRate);
+    const { empIns } = computeInsForGross(annualGross);
     const earnedDeduction = calculateEarnedIncomeDeduction(annualGross);
     const taxable = Math.max(0, annualGross - earnedDeduction - empIns - 1_500_000);
     const rawTax = calculateProgressiveIncomeTax(taxable);
@@ -849,8 +864,10 @@ export function solveExecutivePayroll(
     finalTax: taxPerPerson,
     taxable: earnedIncomeTaxableBasePerPerson,
   } = computeNetForGross(annualGrossPerPerson);
-  const employerInsPerPerson = Math.round(annualGrossPerPerson * employerInsRate);
-  const healthInsPerPersonTotal = Math.round(annualGrossPerPerson * EFFECTIVE_HEALTH_INSURANCE_RATE);
+  const {
+    employerIns: employerInsPerPerson,
+    healthTotal: healthInsPerPersonTotal,
+  } = computeInsForGross(annualGrossPerPerson);
 
   const annualTotalGrossSalary = annualGrossPerPerson * executiveCount;
   const annualTotalNetSalary = netPerPerson * executiveCount;

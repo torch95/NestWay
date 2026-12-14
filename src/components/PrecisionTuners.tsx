@@ -854,6 +854,32 @@ export const PrecisionTuners: React.FC<PrecisionTunersProps> = ({
           </div>
         )}
 
+        {(inputs.realEstate.housingType ?? 'own') === 'own' && (
+          <div className="dock-field" style={{ marginTop: 10 }}>
+            <label
+              className="dock-checkbox-label"
+              style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: '0.84rem' }}
+            >
+              <input
+                type="checkbox"
+                checked={inputs.realEstate.indexAssessedValueToInflation ?? true}
+                onChange={(e) =>
+                  onChange({
+                    ...inputs,
+                    realEstate: {
+                      ...inputs.realEstate,
+                      indexAssessedValueToInflation: e.target.checked,
+                    },
+                  })
+                }
+              />
+              <span className="dock-label" style={{ fontWeight: 600 }}>
+                자가 거주주택 공시가격 매년 물가상승률 연동 (기본 ON · 전세보증금은 명목 고정)
+              </span>
+            </label>
+          </div>
+        )}
+
         {reTransition.strategy === 'housing_pension' && (
           <div className="dock-row-2col">
             <label className="dock-field">
@@ -882,7 +908,7 @@ export const PrecisionTuners: React.FC<PrecisionTunersProps> = ({
             </label>
 
             <label className="dock-field">
-              <span className="dock-label">주택연금 예상 월수령액 (비과세)</span>
+              <span className="dock-label">주택연금 예상 월수령액 (비과세 · 명목 정액, 물가 미연동)</span>
               <div className="dock-input-unit">
                 <NumericInput
                   step={10}
@@ -939,29 +965,50 @@ export const PrecisionTuners: React.FC<PrecisionTunersProps> = ({
           </select>
         </label>
 
-        <label className="dock-field">
-          <span className="dock-label">
-            연간 법인 기장·유지 고정비 <FieldHelpBadge helpKey="corpMaintenanceFee" />
-          </span>
-          <div className="dock-input-unit">
-            <NumericInput
-              step={50}
-              min={0}
-              fallback={0}
-              value={Math.round((inputs.corporate.annualFixedMaintenanceFee || 0) / 10_000)}
-              onChange={(valMan) =>
+        <div className="dock-field">
+          <label className="dock-field" style={{ margin: 0 }}>
+            <span className="dock-label">
+              연간 법인 기장·유지 고정비 <FieldHelpBadge helpKey="corpMaintenanceFee" />
+            </span>
+            <div className="dock-input-unit">
+              <NumericInput
+                step={50}
+                min={0}
+                fallback={0}
+                value={Math.round((inputs.corporate.annualFixedMaintenanceFee || 0) / 10_000)}
+                onChange={(valMan) =>
+                  onChange({
+                    ...inputs,
+                    corporate: {
+                      ...inputs.corporate,
+                      annualFixedMaintenanceFee: valMan * 10_000,
+                    },
+                  })
+                }
+              />
+              <span>만원/년</span>
+            </div>
+          </label>
+          <label
+            className="dock-checkbox-label"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginTop: 6, fontSize: '0.8rem', cursor: 'pointer' }}
+          >
+            <input
+              type="checkbox"
+              checked={inputs.corporate.indexMaintenanceFeeToInflation ?? true}
+              onChange={(e) =>
                 onChange({
                   ...inputs,
                   corporate: {
                     ...inputs.corporate,
-                    annualFixedMaintenanceFee: valMan * 10_000,
+                    indexMaintenanceFeeToInflation: e.target.checked,
                   },
                 })
               }
             />
-            <span>만원/년</span>
-          </div>
-        </label>
+            <span>기장·유지비 매년 물가연동 (기본 ON)</span>
+          </label>
+        </div>
       </div>
 
       <label className="dock-field">

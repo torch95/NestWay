@@ -246,7 +246,9 @@ export const ActionGuideView: React.FC<ActionGuideViewProps> = ({
   const initialTaxable = isDeferredCorp
     ? initialFreeInv
     : Math.round(initialFreeInv * (blueprint.personalRatio / 100));
-  const initialCorp = initialFreeInv - initialTaxable;
+  const initialCorpTransferTax = Math.max(0, Math.round(blueprint.initialCorpTransferTax || 0));
+  const initialCorpGross = initialFreeInv - initialTaxable;
+  const initialCorp = Math.max(0, initialCorpGross - initialCorpTransferTax);
   const totalCorpAdded = Math.max(0, blueprint.corporatePaidInCapital - initialCorp);
   const corpNetReturn = Math.max(0, blueprint.allocCorporate - blueprint.corporatePaidInCapital);
 
@@ -338,7 +340,9 @@ export const ActionGuideView: React.FC<ActionGuideViewProps> = ({
       pct: Number(((blueprint.allocCorporate / bTotal) * 100).toFixed(1)),
       bridgeText: isDeferredCorp
         ? `재직기 0원 → 은퇴 D-Day 일괄 이전(세후 출자원금 ${formatKRW(blueprint.corporatePaidInCapital)})`
-        : `초기 ${formatKRW(initialCorp)} + 적립 ${formatKRW(totalCorpAdded)} + 세후수익 ${formatKRW(corpNetReturn)}`,
+        : initialCorpTransferTax > 0
+          ? `초기 ${formatKRW(initialCorpGross)} − 이전세 ${formatKRW(initialCorpTransferTax)} + 적립 ${formatKRW(totalCorpAdded)} + 세후수익 ${formatKRW(corpNetReturn)}`
+          : `초기 ${formatKRW(initialCorp)} + 적립 ${formatKRW(totalCorpAdded)} + 세후수익 ${formatKRW(corpNetReturn)}`,
       actionTitle: `일반자금의 ${blueprint.corporateRatio}% 배치 · 출자원금 ${formatKRW(blueprint.corporatePaidInCapital)}`,
       actionDetail: '법인가수금(출자원금)은 세금·건보료 0원으로 비과세 선회수하고, 임원 급여로 지역건보료를 방어합니다.',
     },

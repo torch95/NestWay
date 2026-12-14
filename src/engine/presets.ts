@@ -104,6 +104,7 @@ export const DEFAULT_SIMULATION_INPUTS: SimulationInputs = {
   asset: {
     totalInvestment: 1_000_000_000, // 일반 금융자산 10.0억
     selfOwnershipPercent: 50,
+    initialUnrealizedGainPercent: 0,
     growthEtfRatio: 70,
     dividendEtfRatio: 30,
     growthRate: 6.0,
@@ -123,6 +124,8 @@ export const DEFAULT_SIMULATION_INPUTS: SimulationInputs = {
     basicDeduction: 100_000_000,
     apply2024HealthReform: true,
     includePropertyTax: true,
+    indexAssessedValueToInflation: true,
+    hasDependentSponsor: false,
     transition: {
       strategy: 'keep',
       downsizingAge: 65,
@@ -147,7 +150,8 @@ export const DEFAULT_SIMULATION_INPUTS: SimulationInputs = {
   corporate: {
     executiveCount: 2,
     executiveSalaryMonthly: 1_000_000,
-    annualFixedMaintenanceFee: 3_600_000,
+    annualFixedMaintenanceFee: 2_400_000,
+    indexMaintenanceFeeToInflation: true,
     taxType: 'transparent', // 투자법인 = 성실신고확인 소규모법인(지배주주 50% 초과·이자배당 50% 이상·상시근로자 5인 미만) 22%
     customCorporateTaxRate: 22,
     taxRecognitionMode: 'realized',
@@ -510,22 +514,26 @@ export const PRESET_SCENARIOS: PresetScenarioItem[] = [
   },
 ];
 
+function formatIntCommas(n: number): string {
+  return String(Math.trunc(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
 export function formatKRW(amount: number, exactWon = false): string {
   const n = Math.round(amount || 0);
   if (exactWon) {
-    return `${n.toLocaleString('ko-KR')}원`;
+    return `${formatIntCommas(n)}원`;
   }
   const abs = Math.abs(n);
   const sign = n < 0 ? '-' : '';
   if (abs >= 100_000_000) {
     const eok = Math.floor(abs / 100_000_000);
     const man = Math.round((abs % 100_000_000) / 10_000);
-    if (man === 0) return `${sign}${eok.toLocaleString('ko-KR')}억`;
-    if (man === 10_000) return `${sign}${(eok + 1).toLocaleString('ko-KR')}억`;
-    return `${sign}${eok.toLocaleString('ko-KR')}억 ${man.toLocaleString('ko-KR')}만`;
+    if (man === 0) return `${sign}${formatIntCommas(eok)}억`;
+    if (man === 10_000) return `${sign}${formatIntCommas(eok + 1)}억`;
+    return `${sign}${formatIntCommas(eok)}억 ${formatIntCommas(man)}만`;
   }
   if (abs >= 10_000) {
-    return `${sign}${Math.round(abs / 10_000).toLocaleString('ko-KR')}만원`;
+    return `${sign}${formatIntCommas(Math.round(abs / 10_000))}만원`;
   }
-  return `${n.toLocaleString('ko-KR')}원`;
+  return `${formatIntCommas(n)}원`;
 }
