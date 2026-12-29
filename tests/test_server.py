@@ -236,7 +236,7 @@ class ServerBackendTest(unittest.TestCase):
   def test_no_passcode_hint_or_plaintext_fallback_in_repo(self):
     skip_dirs = {"node_modules", ".git", ".agents", "dist", "dist-test"}
     for p in server.REPO_ROOT.rglob("*"):
-      if any(part in skip_dirs for part in p.parts):
+      if any(part in skip_dirs for part in p.relative_to(server.REPO_ROOT).parts):
         continue
       if not p.is_file() or p.suffix not in (".py", ".ts", ".tsx", ".html"):
         continue

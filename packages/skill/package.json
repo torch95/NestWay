@@ -1,0 +1,19 @@
+{
+  "name": "@nestway/skill",
+  "version": "1.2.26",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "nestway-cli": "./dist/cli.mjs",
+    "nestway-mcp": "./dist/mcp.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "eval": "node scripts/eval.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@nestway/engine": "*",
+    "@nestway/agent": "*"
+  }
+}

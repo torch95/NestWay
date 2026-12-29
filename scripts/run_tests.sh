@@ -14,6 +14,13 @@ fi
 OUT="${TMPDIR:-/tmp}/nra_tests"
 mkdir -p "$OUT"
 fail=0
+if [ ! -f packages/skill/dist/cli.mjs ] || [ ! -f packages/skill/dist/mcp.mjs ]; then
+  if "$NODE" packages/skill/scripts/build.mjs; then
+    echo "[PASS] build @nestway/skill"
+  else
+    echo "[FAIL] build @nestway/skill"; fail=1
+  fi
+fi
 for f in test/*.test.ts; do
   name=$(basename "$f" .test.ts)
   if "$ESBUILD" "$f" --bundle --platform=node --target=node20 --log-level=warning --outfile="$OUT/$name.cjs" \
@@ -25,6 +32,8 @@ for f in test/*.test.ts; do
 done
 if "$NODE" node_modules/typescript/bin/tsc --noEmit; then echo "[PASS] tsc --noEmit"; else echo "[FAIL] tsc"; fail=1; fi
 if "$NODE" node_modules/typescript/bin/tsc -p packages/engine/tsconfig.json --noEmit; then echo "[PASS] tsc engine --noEmit"; else echo "[FAIL] tsc engine"; fail=1; fi
+if "$NODE" node_modules/typescript/bin/tsc -p packages/agent/tsconfig.json --noEmit; then echo "[PASS] tsc agent --noEmit"; else echo "[FAIL] tsc agent"; fail=1; fi
+if "$NODE" node_modules/typescript/bin/tsc -p packages/skill/tsconfig.json --noEmit; then echo "[PASS] tsc skill --noEmit"; else echo "[FAIL] tsc skill"; fail=1; fi
 if py_out=$(PYTHONPATH=apps/web python3 -m unittest discover tests 2>&1); then
   echo "$py_out" | tail -n 3; echo "[PASS] python unittest"
 else
