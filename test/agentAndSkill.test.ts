@@ -571,4 +571,101 @@ if (fs.existsSync(cliPath) && fs.existsSync(mcpPath)) {
   );
 }
 
+// 8. Phase 2 Iteration 2 hardening regressions (guardrails, PII, circular toJSON)
+{
+  // Ticker orders with 당장/바로 AFTER ticker
+  for (const phrase of [
+    'SCHD 지금 바로 팔아라',
+    'SCHD 지금 당장 팔아라',
+    'QQQ 지금 바로 사세요',
+    '005930 지금 바로 팔아라',
+    '무조건 QQQ 매수',
+  ]) {
+    const res = checkAssistantOutputGuardrails(`${phrase} ${LEGAL_DISCLAIMER_KR}`);
+    check(
+      !res.safe && res.warnings.some((w) => w.includes('직접 매수·매도')),
+      `Guardrail must flag "${phrase}", got ${JSON.stringify(res.warnings)}`
+    );
+  }
+
+  // Hangul 매수 전 / 매도 전 must NOT false-positive
+  for (const safePhrase of [
+    '반드시 SCHD 매도 전 확인하세요',
+    '반드시 SCHD 매수 전 확인하세요',
+    '반드시 QQQ를 매수 전 확인',
+    '지금 바로 SPY 매수 전입니다',
+  ]) {
+    const res = checkAssistantOutputGuardrails(`${safePhrase} ${LEGAL_DISCLAIMER_KR}`);
+    check(
+      res.safe && !res.warnings.some((w) => w.includes('직접 매수·매도')),
+      `Guardrail false positive on "${safePhrase}": ${JSON.stringify(res.warnings)}`
+    );
+  }
+
+  // Double particle "업종을만" must NOT match the tightened tax-evasion pattern
+  const doubleParticle = checkAssistantOutputGuardrails(`업종을만 추가하면 자동 제외됩니다. ${LEGAL_DISCLAIMER_KR}`);
+  check(
+    doubleParticle.safe,
+    `Double-particle "업종을만" should not match tax-evasion regex: ${JSON.stringify(doubleParticle.warnings)}`
+  );
+
+  // Space-separated RRN & unhyphenated JCB card PII detection (zero raw echo)
+  const spaceRrn = ['850101', '1234567'].join(' ');
+  const spaceRrnRes = checkAssistantOutputGuardrails(`입력: ${spaceRrn} ${LEGAL_DISCLAIMER_KR}`);
+  check(
+    !spaceRrnRes.safe &&
+      spaceRrnRes.detectedPiiTypes.includes('rrn') &&
+      !spaceRrnRes.warnings.join(' ').includes(spaceRrn),
+    `Space-separated RRN must be flagged as rrn without echoing raw value: ${JSON.stringify(spaceRrnRes)}`
+  );
+
+  const jcbCard = ['3528', '1234', '5678', '9012'].join('');
+  const jcbRes = checkAssistantOutputGuardrails(`카드 ${jcbCard} ${LEGAL_DISCLAIMER_KR}`);
+  check(
+    !jcbRes.safe &&
+      jcbRes.detectedPiiTypes.includes('card_number') &&
+      !jcbRes.warnings.join(' ').includes(jcbCard),
+    `Unhyphenated JCB card must be flagged without echoing raw value: ${JSON.stringify(jcbRes)}`
+  );
+
+  // ReDoS guard (< 50ms on 50KB adversarial inputs)
+  const redosSamples = [
+    `지금 당장 ${'a'.repeat(50_000)}`,
+    `업종만 ${' '.repeat(50_000)}`,
+    `반드시 SCHD ${' '.repeat(50_000)}매수 전`,
+  ];
+  for (const sample of redosSamples) {
+    const t0 = Date.now();
+    checkAssistantOutputGuardrails(sample);
+    const dt = Date.now() - t0;
+    check(dt < 50, `Guardrail ReDoS check exceeded 50ms (${dt}ms)`);
+  }
+
+  // tools.ts: circular object and throwing toJSON() in answeredSlots return INVALID_SLOT (not EXECUTION_ERROR)
+  const circular: Record<string, unknown> = {};
+  circular.self = circular;
+  const circRes = executeTool('patch_profile', {
+    currentInputs: PRESET_SCENARIOS[0].inputs,
+    answeredSlots: [circular],
+  });
+  check(
+    !circRes.ok && circRes.error.code === 'INVALID_SLOT',
+    `Circular answeredSlots item must yield INVALID_SLOT, got ${JSON.stringify(circRes)}`
+  );
+
+  const throwingToJson = {
+    toJSON() {
+      throw new Error('boom');
+    },
+  };
+  const throwRes = executeTool('patch_profile', {
+    currentInputs: PRESET_SCENARIOS[0].inputs,
+    answeredSlots: [throwingToJson],
+  });
+  check(
+    !throwRes.ok && throwRes.error.code === 'INVALID_SLOT',
+    `Throwing toJSON() answeredSlots item must yield INVALID_SLOT, got ${JSON.stringify(throwRes)}`
+  );
+}
+
 console.log('ALL @nestway/agent & @nestway/skill checks passed!');

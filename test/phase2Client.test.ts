@@ -1,8 +1,10 @@
 import {
+  createInterviewState,
+  getInterviewStatus,
   listToolDefinitions,
   type JsonSchema,
 } from '@nestway/agent';
-import { defineInputs, PRESET_SCENARIOS } from '@nestway/engine';
+import { defineInputs, parseScenarioJson, PRESET_SCENARIOS } from '@nestway/engine';
 
 declare function require(id: string): {
   readFileSync(p: string, enc: string): string;
@@ -23,6 +25,7 @@ import {
 } from '../apps/web/src/lib/byokStorage';
 import {
   MAX_TOOL_ROUNDS,
+  advanceInterviewFromToolCall,
   buildAnthropicRequest,
   buildGeminiRequest,
   buildOpenAiRequest,
@@ -32,6 +35,7 @@ import {
   runDeterministicQuickAction,
   scrubApiKey,
   toGeminiSchema,
+  validateApiKey,
   validateModelName,
 } from '../apps/web/src/lib/aiClient';
 
@@ -454,6 +458,304 @@ async function run() {
     if (file.includes('AiOnboardingChat') || file.includes('CopilotDrawer') || file.includes('ByokSettingsModal') || file.includes('aiClient') || file.includes('byokStorage')) {
       assert(!text.includes('주식회사') && !text.includes('(주)') && !text.includes('마찰'), `Forbidden copy term in ${file}`);
     }
+  }
+
+  // 8. Phase 2 Iteration 2 remediation regressions
+  // 8a. F1: invalid provider MUST throw instead of falling through to Anthropic
+  {
+    let fetchCalled = false;
+    let errMsg = '';
+    try {
+      await runByokChatTurn({
+        config: { provider: 'evil' as any, model: 'gemini-2.5-flash', apiKey: fakeKey },
+        history: [],
+        userMessage: 'hi',
+        currentInputs: customInputs,
+        fetchImpl: (async () => {
+          fetchCalled = true;
+          return new Response('{}', { status: 200 });
+        }) as typeof fetch,
+      });
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : '';
+    }
+    assert(!fetchCalled && errMsg.includes('지원하지 않는 AI 제공자'), `Invalid provider must throw without fetching: fetchCalled=${fetchCalled}, err=${errMsg}`);
+  }
+
+  // 8b. F2: scrubApiKey covers raw, upper/lower %XX, double-encoded, encodeURI, '+'-for-space & replyText scrubbing
+  {
+    const specialKey = 'sk test+1/2=3?a&b';
+    const encUpper = encodeURIComponent(specialKey);
+    const encLower = encUpper.toLowerCase();
+    const doubleEncLower = encodeURIComponent(encUpper).toLowerCase();
+    const plusSpace = encUpper.replace(/%20/gi, '+');
+    for (const variant of [specialKey, encUpper, encLower, doubleEncLower, plusSpace, encodeURI(specialKey)]) {
+      const s = scrubApiKey(`err ${variant} tail`, specialKey);
+      assert(s === 'err [REDACTED_KEY] tail', `scrubApiKey missed variant "${variant}": got "${s}"`);
+    }
+
+    const echoFetch: typeof fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: `키 확인: ${encLower}` } }],
+        }),
+        { status: 200 }
+      )) as typeof fetch;
+    const echoed = await runByokChatTurn({
+      config: { provider: 'openai', model: 'gpt-4.1-mini', apiKey: specialKey },
+      history: [],
+      userMessage: '키 알려줘',
+      currentInputs: customInputs,
+      fetchImpl: echoFetch,
+    });
+    assert(
+      !echoed.replyText.includes(specialKey) &&
+        !echoed.replyText.toLowerCase().includes(encLower) &&
+        echoed.replyText.includes('[REDACTED_KEY]'),
+      `replyText must scrub echoed API key: ${echoed.replyText}`
+    );
+  }
+
+  // 8c. F3 & F6: strict model validation & CRLF/control-char apiKey rejection
+  for (const badModel of ['.', '..', '.hidden', 'trailing.', 'a..b', 'a'.repeat(101), 'a'.repeat(200), '../../etc/passwd', 'gemini-2.5-flash?key=evil', 'foo#bar', 'm\r\nX:1']) {
+    let rejected = false;
+    try {
+      validateModelName(badModel);
+    } catch {
+      rejected = true;
+    }
+    assert(rejected, `Model name "${badModel.slice(0, 30)}" must be rejected`);
+  }
+  for (const goodModel of ['gemini-2.5-flash', 'gpt-4.1-mini', 'claude-sonnet-4-5', 'a'.repeat(100)]) {
+    assert(validateModelName(goodModel) === goodModel, `Valid model "${goodModel.slice(0, 30)}" must be accepted`);
+  }
+
+  for (const badKey of ['', '   ', 'sk-test\r\nX-Evil: 1', 'sk-test\nfoo', 'sk-test\x00bar']) {
+    let rejected = false;
+    try {
+      validateApiKey(badKey);
+    } catch {
+      rejected = true;
+    }
+    assert(rejected, `Bad apiKey (${JSON.stringify(badKey)}) must be rejected`);
+  }
+  {
+    let reqRejected = false;
+    try {
+      buildGeminiRequest({
+        model: 'gemini-2.5-flash',
+        apiKey: 'AIza-key\r\nX-Evil: 1',
+        systemPrompt: 'sys',
+        contents: [],
+      });
+    } catch {
+      reqRejected = true;
+    }
+    assert(reqRejected, 'buildGeminiRequest must reject CRLF apiKey');
+  }
+
+  // 8d. F4: byokStorage strict validation & null crash prevention
+  {
+    const s = createMemoryStorage();
+    assert(!saveByokConfig({ provider: 'evil' as any, model: 'gemini-2.5-flash', apiKey: 'sk-ok' }, s), 'Invalid provider save must return false');
+    assert(!saveByokConfig({ provider: 'gemini', model: 'gemini-2.5-flash', apiKey: '   ' }, s), 'Whitespace apiKey save must return false');
+    assert(!saveByokConfig({ provider: 'gemini', model: null as any, apiKey: 'sk-ok' }, s), 'null model save must return false without throwing');
+    assert(!saveByokConfig({ provider: 'gemini', model: 'a'.repeat(120), apiKey: 'sk-ok' }, s), 'Oversized model save must return false');
+    assert(!saveByokConfig({ provider: 'gemini', model: '../../etc/passwd', apiKey: 'sk-ok' }, s), 'Traversal model save must return false');
+    assert(!saveByokConfig({ provider: 'gemini', model: 'gemini-2.5-flash', apiKey: 'sk-ok\r\nX:1' }, s), 'CRLF apiKey save must return false');
+    assert(s.getItem(BYOK_STORAGE_KEY) === null, 'Failed saveByokConfig must not write corrupt entry');
+
+    for (const rawBad of [
+      { provider: 'gemini', model: 'a'.repeat(150), apiKey: 'sk-ok' },
+      { provider: 'gemini', model: '../../etc/passwd', apiKey: 'sk-ok' },
+      { provider: 'gemini', model: 'gemini-2.5-flash?key=evil', apiKey: 'sk-ok' },
+      { provider: 'gemini', model: '..', apiKey: 'sk-ok' },
+      { provider: 'gemini', model: 'gemini-2.5-flash', apiKey: 'sk-ok\r\nX:1' },
+      { provider: 'gemini', model: 'gemini-2.5-flash', apiKey: '   ' },
+    ]) {
+      s.setItem(BYOK_STORAGE_KEY, JSON.stringify(rawBad));
+      assert(loadByokConfig(s) === null, `loadByokConfig must reject ${JSON.stringify(rawBad)}`);
+    }
+    assert(!isByokConfigured({ provider: 'gemini', model: '..', apiKey: 'sk-ok' }), 'isByokConfigured must reject invalid model');
+    assert(!isByokConfigured({ provider: 'gemini', model: 'gemini-2.5-flash', apiKey: 'sk\n1' }), 'isByokConfigured must reject CRLF key');
+  }
+
+  // 8e. F5: OpenAI malformed JSON args & missing tc.function still record telemetry & emit tool messages
+  {
+    const reqBodies: Array<Record<string, any>> = [];
+    let step = 0;
+    const mockFetch: typeof fetch = (async (_u, init) => {
+      reqBodies.push(JSON.parse(String(init?.body)));
+      step += 1;
+      if (step === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  tool_calls: [
+                    { id: 'c_bad_json', type: 'function', function: { name: 'patch_profile', arguments: '{bad' } },
+                    { id: 'c_no_fn', type: 'function' },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { role: 'assistant', content: '처리 완료' } }] }),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+
+    const executedEvents: Array<{ name: string; ok: boolean }> = [];
+    const res = await runByokChatTurn({
+      config: { provider: 'openai', model: 'gpt-4.1-mini', apiKey: fakeKey },
+      history: [],
+      userMessage: '테스트',
+      currentInputs: customInputs,
+      fetchImpl: mockFetch,
+      onToolExecuted: (name, r) => executedEvents.push({ name, ok: r.ok }),
+    });
+    assert(res.toolCalls.length === 2 && res.toolCalls.every((c) => !c.ok), `Expected 2 failed toolCalls, got ${JSON.stringify(res.toolCalls)}`);
+    assert(executedEvents.length === 2, `Expected 2 onToolExecuted events, got ${executedEvents.length}`);
+    const toolMsgs = (reqBodies[1].messages as Array<{ role: string; tool_call_id?: string }>).filter((m) => m.role === 'tool');
+    assert(
+      toolMsgs.some((m) => m.tool_call_id === 'c_bad_json') && toolMsgs.some((m) => m.tool_call_id === 'c_no_fn'),
+      `Missing OpenAI role:tool messages: ${JSON.stringify(toolMsgs)}`
+    );
+  }
+
+  // 8f. F7: Anthropic empty tool_use fails fast on round 1
+  {
+    let calls = 0;
+    const emptyToolUseFetch: typeof fetch = (async () => {
+      calls += 1;
+      return new Response(
+        JSON.stringify({ stop_reason: 'tool_use', content: [{ type: 'text', text: 'hmm' }] }),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+    let fastFailed = false;
+    try {
+      await runByokChatTurn({
+        config: { provider: 'anthropic', model: 'claude-sonnet-4-5', apiKey: fakeKey },
+        history: [],
+        userMessage: 'test',
+        currentInputs: customInputs,
+        fetchImpl: emptyToolUseFetch,
+      });
+    } catch (err) {
+      fastFailed = err instanceof Error && err.message.includes('tool_use');
+    }
+    assert(fastFailed && calls === 1, `Anthropic empty tool_use must fail fast on round 1, got calls=${calls}`);
+  }
+
+  // 8g. F8: retire_plus_2y label accuracy at age 79 and 80
+  {
+    const retire80 = defineInputs({
+      ...PRESET_SCENARIOS[0].inputs,
+      pension: { ...PRESET_SCENARIOS[0].inputs.pension, currentAgeSelf: 78 },
+      transition: { ...PRESET_SCENARIOS[0].inputs.transition, targetRetirementAgeSelf: 80 },
+    });
+    const r80 = runDeterministicQuickAction('retire_plus_2y', retire80);
+    assert(r80.result.ok && r80.summary.includes('이미 상한 80세') && !r80.summary.includes('(+2년)'), `Expected age-80 cap label, got: ${r80.summary}`);
+
+    const retire79 = defineInputs({
+      ...PRESET_SCENARIOS[0].inputs,
+      pension: { ...PRESET_SCENARIOS[0].inputs.pension, currentAgeSelf: 75 },
+      transition: { ...PRESET_SCENARIOS[0].inputs.transition, targetRetirementAgeSelf: 79 },
+    });
+    const r79 = runDeterministicQuickAction('retire_plus_2y', retire79);
+    assert(r79.result.ok && r79.summary.includes('(+1년)') && !r79.summary.includes('(+2년)'), `Expected +1년 label at age 79, got: ${r79.summary}`);
+  }
+
+  // 8h. Export JSON direct string round-trip via parseScenarioJson (no double-stringify)
+  {
+    const expRes = runDeterministicQuickAction('export_json', customInputs);
+    assert(expRes.result.ok, 'export_json must succeed');
+    const jsonStr = (expRes.result.data as { json: string }).json;
+    assert(typeof jsonStr === 'string', 'export_scenario_json.data.json must be string');
+    const roundTripped = parseScenarioJson(jsonStr);
+    assert(
+      roundTripped.cashflow.targetNetMonthlyLivingExpense === customInputs.cashflow.targetNetMonthlyLivingExpense,
+      'Direct parseScenarioJson round-trip must preserve inputs'
+    );
+    let doubleStringifyFails = false;
+    try {
+      parseScenarioJson(JSON.stringify(jsonStr, null, 2));
+    } catch {
+      doubleStringifyFails = true;
+    }
+    assert(doubleStringifyFails, 'Double-stringified JSON fails parseScenarioJson (confirming regression test validity)');
+  }
+
+  // 8i. advanceInterviewFromToolCall canonical parity with extractAnsweredTier1Slots & presetId
+  {
+    const baseState = createInterviewState();
+    const afterPreset = advanceInterviewFromToolCall(
+      baseState,
+      'patch_profile',
+      { ok: true, data: { appliedPresetId: 'standard-50-60', changedFields: ['preset'] } },
+      { presetId: 'standard-50-60' }
+    );
+    assert(getInterviewStatus(afterPreset).tier1Complete, 'presetId tool call must mark tier1Complete=true');
+
+    for (const partialPatch of [
+      { pension: { hasSpouse: false } },
+      { pension: { currentAgeSpouse: 48 } },
+      { asset: { selfOwnershipPercent: 50 } },
+      { asset: { initialUnrealizedGainPercent: 30 } },
+      { accounts: { selfIsaAnnualAddition: 20_000_000 } },
+    ]) {
+      const next = advanceInterviewFromToolCall(
+        baseState,
+        'patch_profile',
+        { ok: true, data: { inputs: customInputs, changedFields: [] } },
+        { patch: partialPatch }
+      );
+      assert(
+        getInterviewStatus(next).answeredSlots.length === 0,
+        `Partial patch ${JSON.stringify(partialPatch)} must NOT falsely mark Tier 1 slots answered`
+      );
+    }
+  }
+
+  // 8j. Static React lifecycle, export, tab ARIA, and CSS readability invariants
+  {
+    const drawerSrc = fs.readFileSync(path.join(webRoot, 'components/CopilotDrawer.tsx'), 'utf8');
+    assert(drawerSrc.includes('}, [open]);'), 'CopilotDrawer lifecycle useEffect must depend ONLY on [open]');
+    assert(!drawerSrc.includes('[open, onClose]'), 'CopilotDrawer must NOT include onClose in lifecycle effect deps');
+    assert(drawerSrc.includes('byok-modal-backdrop'), 'CopilotDrawer must guard Escape when ByokSettingsModal is open');
+    assert(drawerSrc.includes('e.key === \'Tab\''), 'CopilotDrawer must implement Tab focus trap');
+    assert(drawerSrc.includes('if (isSending) return;'), 'CopilotDrawer must guard concurrent sends');
+
+    const modalSrc = fs.readFileSync(path.join(webRoot, 'components/ByokSettingsModal.tsx'), 'utf8');
+    assert(modalSrc.includes('}, [open]);'), 'ByokSettingsModal lifecycle useEffect must depend ONLY on [open]');
+    assert(!modalSrc.includes('[open, config, onClose]'), 'ByokSettingsModal must NOT include onClose/config in lifecycle effect deps');
+    assert(modalSrc.includes('saveTimerRef') && modalSrc.includes('stopImmediatePropagation'), 'ByokSettingsModal must clear save timer and stop Escape propagation');
+
+    const chatSrc = fs.readFileSync(path.join(webRoot, 'components/AiOnboardingChat.tsx'), 'utf8');
+    assert(!chatSrc.includes('JSON.stringify(d.json'), 'AiOnboardingChat must NOT double-stringify d.json');
+    assert(chatSrc.includes('new Blob([d.json]'), 'AiOnboardingChat must pass d.json directly to Blob');
+    assert(!chatSrc.includes('inferSlotsFromChangedFields'), 'AiOnboardingChat must not keep divergent inferSlotsFromChangedFields');
+    assert(chatSrc.includes('advanceInterviewFromToolCall'), 'AiOnboardingChat must use canonical advanceInterviewFromToolCall');
+    assert(chatSrc.includes('abortRef.current?.abort()'), 'AiOnboardingChat must abort active request on unmount');
+    assert(chatSrc.includes('useDeferredValue(plan)'), 'AiOnboardingChat must derive diagnosis card live from plan');
+
+    assert(appSrc.includes('aria-controls="wizard-panel-chat"') && appSrc.includes('aria-controls="wizard-panel-manual"'), 'App.tsx subtoggle tabs must declare aria-controls');
+    assert(appSrc.includes('closeCopilot') && appSrc.includes('closeByokModal'), 'App.tsx must memoize closeCopilot and closeByokModal');
+
+    // Every appended Phase 2 font-size declaration must be >= 12px and .byok-modal-backdrop z-index === 105
+    const fontMatches = tailCss.match(/font-size:\s*(\d+(?:\.\d+)?)px/g) ?? [];
+    for (const m of fontMatches) {
+      const val = parseFloat(m.replace(/[^0-9.]/g, ''));
+      assert(val >= 12, `Phase 2 CSS font-size must be >= 12px, found "${m}"`);
+    }
+    assert(tailCss.includes('.byok-modal-backdrop') && tailCss.includes('z-index: 105;'), '.byok-modal-backdrop must use z-index: 105');
   }
 
   console.log('ALL Phase 2 BYOK/client & static invariant checks passed!');

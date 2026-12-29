@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   LEGAL_DISCLAIMER_KR,
   PII_MINIMIZATION_WARNING_KR,
@@ -9,17 +9,23 @@ import {
   type Tier1Slot,
   type Tier2Branch,
   advanceInterviewState,
+  detectTier2Branches,
   executeTool,
   getInterviewStatus,
 } from '@nestway/agent';
 import {
   PRESET_SCENARIOS,
+  classifyPlanVerdict,
+  evaluateSensitivityBand,
+  formatKRW,
+  pickActiveCard,
   type OptimizationMasterPlan,
   type SimulationInputs,
 } from '@nestway/engine';
 import {
   type ChatMessageItem,
   type QuickActionId,
+  advanceInterviewFromToolCall,
   checkUserInputPii,
   runByokChatTurn,
   runDeterministicQuickAction,
@@ -73,18 +79,6 @@ function makeMsgId(): string {
   return `m_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function inferSlotsFromChangedFields(changedFields: readonly string[]): Tier1Slot[] {
-  const matched = new Set<Tier1Slot>();
-  for (const field of changedFields) {
-    for (const q of TIER1_QUESTIONS) {
-      if (q.fields.includes(field)) {
-        matched.add(q.slot);
-      }
-    }
-  }
-  return Array.from(matched);
-}
-
 function extractDiagnosisSnapshot(data: unknown): DiagnosisSnapshot | null {
   if (!data || typeof data !== 'object') return null;
   const d = data as Record<string, any>;
@@ -120,12 +114,11 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
   const [isSending, setIsSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [pendingPiiTypes, setPendingPiiTypes] = useState<string[] | null>(null);
-  const [latestDiagnosis, setLatestDiagnosis] = useState<DiagnosisSnapshot | null>(() => {
+  const [hasDiagnosis, setHasDiagnosis] = useState<boolean>(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
-      const snap = extractDiagnosisSnapshot(messages[i].toolPayload);
-      if (snap) return snap;
+      if (extractDiagnosisSnapshot(messages[i].toolPayload)) return true;
     }
-    return null;
+    return false;
   });
 
   // Guided Tier 1 quick-entry form values synced cleanly per current question
@@ -178,6 +171,63 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
   const abortRef = useRef<AbortController | null>(null);
   const status = useMemo(() => getInterviewStatus(interviewState), [interviewState]);
   const byokReady = isByokConfigured(byokConfig);
+  const deferredPlan = useDeferredValue(plan);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    setHasSpouseInput(inputs.pension.hasSpouse ?? true);
+    setAgeSelfInput(inputs.pension.currentAgeSelf);
+    setAgeSpouseInput(inputs.pension.currentAgeSpouse);
+    setRetireAgeInput(inputs.transition.targetRetirementAgeSelf);
+    setLivingManInput(Math.round(inputs.cashflow.targetNetMonthlyLivingExpense / 10_000));
+    setGeneralAssetEokInput(Number((inputs.asset.totalInvestment / 100_000_000).toFixed(2)));
+    setSelfIsaManInput(Math.round((inputs.accounts.selfIsaBalance ?? 0) / 10_000));
+    setSelfPensionManInput(Math.round((inputs.accounts.selfPersonalPensionBalance ?? 0) / 10_000));
+    setSelfIrpManInput(Math.round((inputs.accounts.selfRetirementPensionBalance ?? 0) / 10_000));
+    setSeveranceManInput(Math.round((inputs.transition.expectedSeverancePay ?? 0) / 10_000));
+    setMonthlySaveManInput(Math.round((inputs.transition.preRetirementMonthlySavings ?? 0) / 10_000));
+    setHousingTypeInput(inputs.realEstate.housingType === 'rent' ? 'rent' : 'own');
+    setHouseValueEokInput(Number(((inputs.realEstate.officiallyAssessedValue ?? 0) / 100_000_000).toFixed(2)));
+    setLeaseDepositEokInput(Number(((inputs.realEstate.leaseDeposit ?? 0) / 100_000_000).toFixed(2)));
+    setMonthlyRentManInput(Math.round((inputs.realEstate.monthlyRent ?? 0) / 10_000));
+    setNpsSelfManInput(Math.round((inputs.pension.expectedMonthlyPensionSelf ?? 0) / 10_000));
+    setNpsSpouseManInput(Math.round((inputs.pension.expectedMonthlyPensionSpouse ?? 0) / 10_000));
+  }, [inputs]);
+
+  // Derive diagnosis summary card live from deferredPlan so it never goes stale vs WizardLiveChip.
+  const latestDiagnosis = useMemo<DiagnosisSnapshot | null>(() => {
+    if (!hasDiagnosis) return null;
+    const activeCard = pickActiveCard(deferredPlan);
+    const band = evaluateSensitivityBand(deferredPlan.inputs, deferredPlan.activeLedger.personalRatio);
+    const verdict = classifyPlanVerdict({
+      allocationStatus: deferredPlan.allocationStatus,
+      depletionAgeSelf: activeCard.depletionAgeSelf,
+      totalUnmetSpendingNeed: deferredPlan.activeLedger.totalUnmetSpendingNeed,
+      survivalProbabilityPercent: band.survivalProbabilityPercent,
+      monthlyBuffer: activeCard.monthlyBuffer,
+    });
+    const triggeredBranches = detectTier2Branches(
+      deferredPlan.inputs,
+      deferredPlan,
+      verdict,
+      band.survivalProbabilityPercent
+    );
+    return {
+      verdictBadge: verdict.badge,
+      verdictSummary: verdict.headline,
+      survivalProbabilityPercent: band.survivalProbabilityPercent,
+      winnerTitle: deferredPlan.winnerTitle,
+      finalNetFormatted: formatKRW(activeCard.finalDisposableNetWorth),
+      sustainableMonthlyFormatted: formatKRW(activeCard.sustainableMonthlyLivingExpense),
+      triggeredBranches,
+      maxResidual: deferredPlan.activeLedger.maxAccountingResidualAbs,
+    };
+  }, [hasDiagnosis, deferredPlan]);
 
   const advanceMultiple = (base: InterviewState, events: InterviewEvent[]): InterviewState => {
     let cur = base;
@@ -192,7 +242,7 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
     if (diag.result.ok) {
       const snap = extractDiagnosisSnapshot(diag.result.data);
       if (snap) {
-        setLatestDiagnosis(snap);
+        setHasDiagnosis(true);
         const nextState = advanceInterviewState(baseState, {
           type: 'complete_diagnosis',
           triggeredBranches: snap.triggeredBranches,
@@ -218,6 +268,7 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
   };
 
   const handleApplyPreset = (presetId: string, label: string) => {
+    if (isSending) return;
     setErrorMsg('');
     const patched = executeTool('patch_profile', {
       currentInputs: inputs,
@@ -240,6 +291,7 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
   };
 
   const handleSubmitGuidedSlot = (slot: Tier1Slot) => {
+    if (isSending) return;
     setErrorMsg('');
     let patch: Record<string, unknown> = {};
     let label = '';
@@ -355,6 +407,7 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
   };
 
   const handleRunBranchAction = (branch: Tier2Branch) => {
+    if (isSending) return;
     setErrorMsg('');
     const actionId = BRANCH_TO_ACTION[branch];
     const entered = advanceInterviewState(interviewState, { type: 'enter_branch', branch });
@@ -391,8 +444,8 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
       setErrorMsg(res.error.message);
       return;
     }
-    const d = res.data as { filename: string; byteLength: number; json: unknown; roundTripVerified: boolean };
-    const blob = new Blob([JSON.stringify(d.json, null, 2)], { type: 'application/json;charset=utf-8' });
+    const d = res.data as { filename: string; byteLength: number; json: string; roundTripVerified: boolean };
+    const blob = new Blob([d.json], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -419,6 +472,7 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
   };
 
   const sendToByok = async (text: string) => {
+    if (isSending) return;
     if (!byokConfig || !isByokConfigured(byokConfig)) {
       onOpenByokSettings();
       return;
@@ -452,31 +506,17 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
         currentInputs: inputs,
         interviewStatus: getInterviewStatus(runningState),
         signal: controller.signal,
-        onPatchApplied: (nextInputs, changedFields, _warnings) => {
+        onPatchApplied: (nextInputs) => {
           onApplyExternalInputs(nextInputs, '✓ AI 대화로 입력 반영됨');
-          const inferred = inferSlotsFromChangedFields(changedFields);
-          if (runningState.stage === 'welcome' && inferred.length > 0) {
-            runningState = advanceInterviewState(runningState, { type: 'start_tier1' });
-          }
-          if (inferred.length > 0) {
-            runningState = advanceInterviewState(runningState, {
-              type: 'answer_slots',
-              slots: inferred,
-            });
-          }
-          onUpdateInterviewState(runningState);
         },
-        onToolExecuted: (toolName, result) => {
-          if (toolName === 'run_retirement_diagnosis' && result.ok) {
-            const snap = extractDiagnosisSnapshot(result.data);
-            if (snap) {
-              setLatestDiagnosis(snap);
-              runningState = advanceInterviewState(runningState, {
-                type: 'complete_diagnosis',
-                triggeredBranches: snap.triggeredBranches,
-              });
-              onUpdateInterviewState(runningState);
-            }
+        onToolExecuted: (toolName, result, toolArgs) => {
+          const updated = advanceInterviewFromToolCall(runningState, toolName, result, toolArgs);
+          if (updated !== runningState) {
+            runningState = updated;
+            onUpdateInterviewState(runningState);
+          }
+          if (toolName === 'run_retirement_diagnosis' && result.ok && extractDiagnosisSnapshot(result.data)) {
+            setHasDiagnosis(true);
           }
         },
       });
@@ -572,6 +612,7 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
               key={preset.id}
               type="button"
               className="btn ai-preset-btn"
+              disabled={isSending}
               onClick={() => handleApplyPreset(preset.id, preset.label)}
             >
               {preset.label}
@@ -784,22 +825,25 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
                     onChange={(e) => setNpsSelfManInput(Number(e.target.value))}
                   />
                 </label>
-                <label className="ai-inline-field">
-                  <span>배우자 국민연금 월 (만 원)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step={5}
-                    value={npsSpouseManInput}
-                    onChange={(e) => setNpsSpouseManInput(Number(e.target.value))}
-                  />
-                </label>
+                {hasSpouseInput && (
+                  <label className="ai-inline-field">
+                    <span>배우자 국민연금 월 (만 원)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={5}
+                      value={npsSpouseManInput}
+                      onChange={(e) => setNpsSpouseManInput(Number(e.target.value))}
+                    />
+                  </label>
+                )}
               </>
             )}
 
             <button
               type="button"
               className="btn ai-primary-btn"
+              disabled={isSending}
               onClick={() => handleSubmitGuidedSlot(activeQuestion.slot)}
             >
               반영하고 다음으로
@@ -840,6 +884,7 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
                     key={branch}
                     type="button"
                     className="btn ai-branch-btn"
+                    disabled={isSending}
                     onClick={() => handleRunBranchAction(branch)}
                   >
                     {TIER2_BRANCH_LABELS[branch]}
@@ -930,7 +975,10 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
         <textarea
           rows={2}
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            if (pendingPiiTypes) setPendingPiiTypes(null);
+          }}
           placeholder={
             byokReady
               ? '예: "은퇴 시점을 62세로 늦추고 월 생활비 400만 원으로 비교해 줘"'

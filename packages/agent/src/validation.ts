@@ -205,10 +205,21 @@ export function isPlainObject(v: unknown): v is Record<string, unknown> {
  * Recursively detects prototype-pollution keys (__proto__, constructor, prototype)
  * including own enumerable properties created by JSON.parse.
  */
-export function findForbiddenKey(value: unknown, path = '$'): string | null {
+export function findForbiddenKey(
+  value: unknown,
+  path = '$',
+  seen: WeakSet<object> = new WeakSet()
+): string | null {
+  if (typeof value !== 'object' || value === null) {
+    return null;
+  }
+  if (seen.has(value)) {
+    return null;
+  }
+  seen.add(value);
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
-      const hit = findForbiddenKey(value[i], `${path}[${i}]`);
+      const hit = findForbiddenKey(value[i], `${path}[${i}]`, seen);
       if (hit) return hit;
     }
     return null;
@@ -218,7 +229,7 @@ export function findForbiddenKey(value: unknown, path = '$'): string | null {
       if (FORBIDDEN_KEYS.has(key)) {
         return `${path}.${key}`;
       }
-      const hit = findForbiddenKey(value[key], `${path}.${key}`);
+      const hit = findForbiddenKey(value[key], `${path}.${key}`, seen);
       if (hit) return hit;
     }
   }

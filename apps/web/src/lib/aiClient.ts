@@ -1,23 +1,29 @@
 import {
   type AgentToolName,
   type GuardrailCheckResult,
+  type InterviewState,
   type InterviewStatus,
   type JsonSchema,
   type PiiDetectionResult,
+  type Tier1Slot,
+  type Tier2Branch,
   type ToolDefinition,
   type ToolResult,
+  advanceInterviewState,
   buildSystemPrompt,
   checkAssistantOutputGuardrails,
   detectPii,
   executeTool,
+  extractAnsweredTier1Slots,
   listToolDefinitions,
 } from '@nestway/agent';
 import type { SimulationInputs } from '@nestway/engine';
-import type { ByokConfig } from './byokStorage';
+import { type ByokConfig, validateApiKey, validateModelName } from './byokStorage';
+
+export { validateApiKey, validateModelName };
 
 export const MAX_TOOL_ROUNDS = 6;
 export const AI_REQUEST_TIMEOUT_MS = 45_000;
-const MODEL_NAME_PATTERN = /^[A-Za-z0-9._-]+$/;
 
 export interface ChatMessageItem {
   id: string;
@@ -70,7 +76,7 @@ export interface ByokChatTurnParams {
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   onPatchApplied?: (nextInputs: SimulationInputs, changedFields: string[], warnings: string[]) => void;
-  onToolExecuted?: (toolName: AgentToolName, result: ToolResult) => void;
+  onToolExecuted?: (toolName: AgentToolName, result: ToolResult, toolArgs?: Record<string, unknown>) => void;
 }
 
 export interface ByokChatTurnResult {
@@ -81,27 +87,43 @@ export interface ByokChatTurnResult {
   latestInputs: SimulationInputs;
 }
 
-/**
- * Validates that a user-entered model identifier contains only safe URL path characters.
- */
-export function validateModelName(model: string): string {
-  const trimmed = model.trim();
-  if (!trimmed || !MODEL_NAME_PATTERN.test(trimmed)) {
-    throw new Error('유효하지 않은 모델 이름입니다. 영문, 숫자, 점(.), 하이픈(-), 밑줄(_)만 입력해 주세요.');
-  }
-  return trimmed;
+function escapeRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
- * Removes any accidental API key echo from upstream error messages.
+ * Removes any accidental API key echo (raw, URL-encoded upper/lower, double-encoded,
+ * encodeURI, and '+'-for-space variants) from upstream errors and assistant replies.
  */
 export function scrubApiKey(text: string, apiKey: string): string {
   const key = apiKey.trim();
   if (!key) return text;
-  let scrubbed = text.split(key).join('[REDACTED_KEY]');
+  const variants = new Set<string>();
+  variants.add(key);
+  variants.add(key.replace(/ /g, '+'));
+  const uriEncoded = encodeURI(key);
+  if (uriEncoded) {
+    variants.add(uriEncoded);
+    variants.add(uriEncoded.replace(/%20/gi, '+'));
+  }
   const encoded = encodeURIComponent(key);
-  if (encoded && encoded !== key) {
-    scrubbed = scrubbed.split(encoded).join('[REDACTED_KEY]');
+  if (encoded) {
+    variants.add(encoded);
+    variants.add(encoded.replace(/%20/gi, '+'));
+    const doubleEncoded = encodeURIComponent(encoded);
+    if (doubleEncoded) {
+      variants.add(doubleEncoded);
+    }
+  }
+  // Sort longest first so double-encoded variants are redacted before substrings.
+  const ordered = Array.from(variants).filter(Boolean).sort((a, b) => b.length - a.length);
+  let scrubbed = text;
+  for (const variant of ordered) {
+    if (variant.includes('%')) {
+      scrubbed = scrubbed.replace(new RegExp(escapeRegex(variant), 'gi'), '[REDACTED_KEY]');
+    } else {
+      scrubbed = scrubbed.split(variant).join('[REDACTED_KEY]');
+    }
   }
   return scrubbed;
 }
@@ -147,12 +169,13 @@ export function buildGeminiRequest(params: {
   tools?: readonly ToolDefinition[];
 }): BuiltRequest {
   const safeModel = validateModelName(params.model);
+  const safeKey = validateApiKey(params.apiKey);
   const tools = params.tools ?? listToolDefinitions();
   return {
     url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(safeModel)}:generateContent`,
     headers: {
       'Content-Type': 'application/json',
-      'x-goog-api-key': params.apiKey.trim(),
+      'x-goog-api-key': safeKey,
     },
     body: {
       systemInstruction: {
@@ -184,12 +207,13 @@ export function buildOpenAiRequest(params: {
   tools?: readonly ToolDefinition[];
 }): BuiltRequest {
   const safeModel = validateModelName(params.model);
+  const safeKey = validateApiKey(params.apiKey);
   const tools = params.tools ?? listToolDefinitions();
   return {
     url: 'https://api.openai.com/v1/chat/completions',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${params.apiKey.trim()}`,
+      Authorization: `Bearer ${safeKey}`,
     },
     body: {
       model: safeModel,
@@ -217,12 +241,13 @@ export function buildAnthropicRequest(params: {
   tools?: readonly ToolDefinition[];
 }): BuiltRequest {
   const safeModel = validateModelName(params.model);
+  const safeKey = validateApiKey(params.apiKey);
   const tools = params.tools ?? listToolDefinitions();
   return {
     url: 'https://api.anthropic.com/v1/messages',
     headers: {
       'Content-Type': 'application/json',
-      'x-api-key': params.apiKey.trim(),
+      'x-api-key': safeKey,
       'anthropic-version': '2023-06-01',
       'anthropic-dangerous-direct-browser-access': 'true',
     },
@@ -375,7 +400,7 @@ function executeAndTrackTool(
       onPatchApplied?.(nextInputs, changedFields, warnings);
     }
   }
-  onToolExecuted?.(toolName, result);
+  onToolExecuted?.(toolName, result, injectedArgs);
   return result;
 }
 
@@ -383,10 +408,7 @@ function executeAndTrackTool(
  * Executes a single user turn with up to MAX_TOOL_ROUNDS of deterministic @nestway/agent tool calls.
  */
 export async function runByokChatTurn(params: ByokChatTurnParams): Promise<ByokChatTurnResult> {
-  const apiKey = params.config.apiKey.trim();
-  if (!apiKey) {
-    throw new Error('BYOK API 키가 설정되지 않았습니다. 우측 상단 설정에서 키를 입력해 주세요.');
-  }
+  const apiKey = validateApiKey(params.config.apiKey);
   const model = validateModelName(params.config.model);
   const timeoutMs = params.timeoutMs ?? AI_REQUEST_TIMEOUT_MS;
   const fetchImpl = params.fetchImpl ?? globalThis.fetch.bind(globalThis);
@@ -398,195 +420,233 @@ export async function runByokChatTurn(params: ByokChatTurnParams): Promise<ByokC
   let replyText = '';
   let roundsUsed = 0;
 
-  if (params.config.provider === 'gemini') {
-    const contents: Array<Record<string, unknown>> = [
-      ...params.history.map((h) => ({
-        role: h.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: h.content }],
-      })),
-      { role: 'user', parts: [{ text: params.userMessage }] },
-    ];
+  switch (params.config.provider) {
+    case 'gemini': {
+      const contents: Array<Record<string, unknown>> = [
+        ...params.history.map((h) => ({
+          role: h.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: h.content }],
+        })),
+        { role: 'user', parts: [{ text: params.userMessage }] },
+      ];
 
-    let finished = false;
-    while (roundsUsed < MAX_TOOL_ROUNDS) {
-      roundsUsed += 1;
-      const req = buildGeminiRequest({ model, apiKey, systemPrompt, contents, tools });
-      const data = await fetchJsonChecked(req, apiKey, timeoutMs, params.signal, fetchImpl);
-      const candidates = Array.isArray(data.candidates) ? data.candidates : [];
-      const firstCandidate = isPlainRecord(candidates[0]) ? candidates[0] : null;
-      const content = firstCandidate && isPlainRecord(firstCandidate.content)
-        ? firstCandidate.content
-        : null;
-      const parts = content && Array.isArray(content.parts) ? content.parts : [];
-      const fnCalls = parts.filter(
-        (p): p is Record<string, unknown> => isPlainRecord(p) && isPlainRecord(p.functionCall)
-      );
-
-      if (fnCalls.length === 0) {
-        replyText = parts
-          .filter((p): p is Record<string, unknown> => isPlainRecord(p) && typeof p.text === 'string')
-          .map((p) => String(p.text))
-          .join('\n')
-          .trim();
-        finished = true;
-        break;
-      }
-
-      // Preserve the entire model turn verbatim (including thoughtSignature when present).
-      if (content) {
-        contents.push(content);
-      }
-
-      const responseParts = fnCalls.map((part) => {
-        const fc = part.functionCall as Record<string, unknown>;
-        const name = typeof fc.name === 'string' ? fc.name : '';
-        const toolResult = executeAndTrackTool(
-          name,
-          fc.args,
-          currentInputsRef,
-          toolCalls,
-          params.onPatchApplied,
-          params.onToolExecuted
+      let finished = false;
+      while (roundsUsed < MAX_TOOL_ROUNDS) {
+        roundsUsed += 1;
+        const req = buildGeminiRequest({ model, apiKey, systemPrompt, contents, tools });
+        const data = await fetchJsonChecked(req, apiKey, timeoutMs, params.signal, fetchImpl);
+        const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+        const firstCandidate = isPlainRecord(candidates[0]) ? candidates[0] : null;
+        const content = firstCandidate && isPlainRecord(firstCandidate.content)
+          ? firstCandidate.content
+          : null;
+        const parts = content && Array.isArray(content.parts) ? content.parts : [];
+        const fnCalls = parts.filter(
+          (p): p is Record<string, unknown> => isPlainRecord(p) && isPlainRecord(p.functionCall)
         );
-        return {
-          functionResponse: {
-            name,
-            response: { result: toolResult },
-          },
-        };
-      });
 
-      contents.push({ role: 'user', parts: responseParts });
-    }
-
-    if (!finished) {
-      throw new Error(`도구 호출 최대 횟수(${MAX_TOOL_ROUNDS}회)를 초과해 중단되었습니다.`);
-    }
-  } else if (params.config.provider === 'openai') {
-    const messages: Array<Record<string, unknown>> = [
-      ...params.history.map((h) => ({ role: h.role, content: h.content })),
-      { role: 'user', content: params.userMessage },
-    ];
-
-    let finished = false;
-    while (roundsUsed < MAX_TOOL_ROUNDS) {
-      roundsUsed += 1;
-      const req = buildOpenAiRequest({ model, apiKey, systemPrompt, messages, tools });
-      const data = await fetchJsonChecked(req, apiKey, timeoutMs, params.signal, fetchImpl);
-      const choices = Array.isArray(data.choices) ? data.choices : [];
-      const firstChoice = isPlainRecord(choices[0]) ? choices[0] : null;
-      const message = firstChoice && isPlainRecord(firstChoice.message) ? firstChoice.message : null;
-      const rawToolCalls = message && Array.isArray(message.tool_calls) ? message.tool_calls : [];
-
-      if (!message || rawToolCalls.length === 0) {
-        replyText = message && typeof message.content === 'string' ? message.content.trim() : '';
-        finished = true;
-        break;
-      }
-
-      messages.push(message);
-      for (const tc of rawToolCalls) {
-        if (!isPlainRecord(tc) || !isPlainRecord(tc.function)) continue;
-        const callId = typeof tc.id === 'string' ? tc.id : `call_${roundsUsed}`;
-        const name = typeof tc.function.name === 'string' ? tc.function.name : '';
-        let parsedArgs: unknown = {};
-        if (typeof tc.function.arguments === 'string' && tc.function.arguments.trim()) {
-          try {
-            parsedArgs = JSON.parse(tc.function.arguments);
-          } catch {
-            parsedArgs = null;
-          }
-        } else if (isPlainRecord(tc.function.arguments)) {
-          parsedArgs = tc.function.arguments;
+        if (fnCalls.length === 0) {
+          replyText = parts
+            .filter((p): p is Record<string, unknown> => isPlainRecord(p) && typeof p.text === 'string')
+            .map((p) => String(p.text))
+            .join('\n')
+            .trim();
+          finished = true;
+          break;
         }
-        const toolResult =
-          parsedArgs === null
-            ? { ok: false as const, error: { code: 'INVALID_ARGS', message: 'tool arguments JSON 파싱 실패' } }
-            : executeAndTrackTool(
-                name,
-                parsedArgs,
-                currentInputsRef,
-                toolCalls,
-                params.onPatchApplied,
-                params.onToolExecuted
-              );
-        messages.push({
-          role: 'tool',
-          tool_call_id: callId,
-          content: JSON.stringify(toolResult),
+
+        // Preserve the entire model turn verbatim (including thoughtSignature when present).
+        if (content) {
+          contents.push(content);
+        }
+
+        const responseParts = fnCalls.map((part) => {
+          const fc = part.functionCall as Record<string, unknown>;
+          const name = typeof fc.name === 'string' ? fc.name : '';
+          const toolResult = executeAndTrackTool(
+            name,
+            fc.args,
+            currentInputsRef,
+            toolCalls,
+            params.onPatchApplied,
+            params.onToolExecuted
+          );
+          return {
+            functionResponse: {
+              name,
+              response: { result: toolResult },
+            },
+          };
         });
-      }
-    }
 
-    if (!finished) {
-      throw new Error(`도구 호출 최대 횟수(${MAX_TOOL_ROUNDS}회)를 초과해 중단되었습니다.`);
-    }
-  } else {
-    // Anthropic Messages API
-    const messages: Array<Record<string, unknown>> = [
-      ...params.history.map((h) => ({ role: h.role, content: h.content })),
-      { role: 'user', content: params.userMessage },
-    ];
-
-    let finished = false;
-    while (roundsUsed < MAX_TOOL_ROUNDS) {
-      roundsUsed += 1;
-      const req = buildAnthropicRequest({ model, apiKey, systemPrompt, messages, tools });
-      const data = await fetchJsonChecked(req, apiKey, timeoutMs, params.signal, fetchImpl);
-      const blocks = Array.isArray(data.content) ? data.content : [];
-      const toolUseBlocks = blocks.filter(
-        (b): b is Record<string, unknown> => isPlainRecord(b) && b.type === 'tool_use'
-      );
-
-      if (data.stop_reason !== 'tool_use' && toolUseBlocks.length === 0) {
-        replyText = blocks
-          .filter(
-            (b): b is Record<string, unknown> =>
-              isPlainRecord(b) && b.type === 'text' && typeof b.text === 'string'
-          )
-          .map((b) => String(b.text))
-          .join('\n')
-          .trim();
-        finished = true;
-        break;
+        contents.push({ role: 'user', parts: responseParts });
       }
 
-      messages.push({ role: 'assistant', content: blocks });
-      const resultBlocks = toolUseBlocks.map((block) => {
-        const id = typeof block.id === 'string' ? block.id : `toolu_${roundsUsed}`;
-        const name = typeof block.name === 'string' ? block.name : '';
-        const toolResult = executeAndTrackTool(
-          name,
-          block.input,
-          currentInputsRef,
-          toolCalls,
-          params.onPatchApplied,
-          params.onToolExecuted
+      if (!finished) {
+        throw new Error(`도구 호출 최대 횟수(${MAX_TOOL_ROUNDS}회)를 초과해 중단되었습니다.`);
+      }
+      break;
+    }
+
+    case 'openai': {
+      const messages: Array<Record<string, unknown>> = [
+        ...params.history.map((h) => ({ role: h.role, content: h.content })),
+        { role: 'user', content: params.userMessage },
+      ];
+
+      let finished = false;
+      while (roundsUsed < MAX_TOOL_ROUNDS) {
+        roundsUsed += 1;
+        const req = buildOpenAiRequest({ model, apiKey, systemPrompt, messages, tools });
+        const data = await fetchJsonChecked(req, apiKey, timeoutMs, params.signal, fetchImpl);
+        const choices = Array.isArray(data.choices) ? data.choices : [];
+        const firstChoice = isPlainRecord(choices[0]) ? choices[0] : null;
+        const message = firstChoice && isPlainRecord(firstChoice.message) ? firstChoice.message : null;
+        const rawToolCalls = message && Array.isArray(message.tool_calls) ? message.tool_calls : [];
+
+        if (!message || rawToolCalls.length === 0) {
+          replyText = message && typeof message.content === 'string' ? message.content.trim() : '';
+          finished = true;
+          break;
+        }
+
+        messages.push(message);
+        for (const tc of rawToolCalls) {
+          if (!isPlainRecord(tc)) continue;
+          const callId = typeof tc.id === 'string' ? tc.id : `call_${roundsUsed}`;
+          if (!isPlainRecord(tc.function)) {
+            const missingFnResult: ToolResult = {
+              ok: false,
+              error: { code: 'INVALID_ARGS', message: 'tool_call.function 필드가 누락되었습니다.' },
+            };
+            toolCalls.push({ name: '' as AgentToolName, ok: false });
+            params.onToolExecuted?.('' as AgentToolName, missingFnResult);
+            messages.push({
+              role: 'tool',
+              tool_call_id: callId,
+              content: JSON.stringify(missingFnResult),
+            });
+            continue;
+          }
+          const name = typeof tc.function.name === 'string' ? tc.function.name : '';
+          let parsedArgs: unknown = {};
+          if (typeof tc.function.arguments === 'string' && tc.function.arguments.trim()) {
+            try {
+              parsedArgs = JSON.parse(tc.function.arguments);
+            } catch {
+              parsedArgs = null;
+            }
+          } else if (isPlainRecord(tc.function.arguments)) {
+            parsedArgs = tc.function.arguments;
+          }
+          let toolResult: ToolResult;
+          if (parsedArgs === null) {
+            toolResult = {
+              ok: false,
+              error: { code: 'INVALID_ARGS', message: 'tool arguments JSON 파싱 실패' },
+            };
+            toolCalls.push({ name: name as AgentToolName, ok: false });
+            params.onToolExecuted?.(name as AgentToolName, toolResult);
+          } else {
+            toolResult = executeAndTrackTool(
+              name,
+              parsedArgs,
+              currentInputsRef,
+              toolCalls,
+              params.onPatchApplied,
+              params.onToolExecuted
+            );
+          }
+          messages.push({
+            role: 'tool',
+            tool_call_id: callId,
+            content: JSON.stringify(toolResult),
+          });
+        }
+      }
+
+      if (!finished) {
+        throw new Error(`도구 호출 최대 횟수(${MAX_TOOL_ROUNDS}회)를 초과해 중단되었습니다.`);
+      }
+      break;
+    }
+
+    case 'anthropic': {
+      const messages: Array<Record<string, unknown>> = [
+        ...params.history.map((h) => ({ role: h.role, content: h.content })),
+        { role: 'user', content: params.userMessage },
+      ];
+
+      let finished = false;
+      while (roundsUsed < MAX_TOOL_ROUNDS) {
+        roundsUsed += 1;
+        const req = buildAnthropicRequest({ model, apiKey, systemPrompt, messages, tools });
+        const data = await fetchJsonChecked(req, apiKey, timeoutMs, params.signal, fetchImpl);
+        const blocks = Array.isArray(data.content) ? data.content : [];
+        const toolUseBlocks = blocks.filter(
+          (b): b is Record<string, unknown> => isPlainRecord(b) && b.type === 'tool_use'
         );
-        return {
-          type: 'tool_result',
-          tool_use_id: id,
-          content: JSON.stringify(toolResult),
-          is_error: !toolResult.ok,
-        };
-      });
-      messages.push({ role: 'user', content: resultBlocks });
+
+        if (data.stop_reason === 'tool_use' && toolUseBlocks.length === 0) {
+          throw new Error('AI 응답이 tool_use 상태이지만 실행할 tool_use 블록이 누락되었습니다.');
+        }
+
+        if (data.stop_reason !== 'tool_use' && toolUseBlocks.length === 0) {
+          replyText = blocks
+            .filter(
+              (b): b is Record<string, unknown> =>
+                isPlainRecord(b) && b.type === 'text' && typeof b.text === 'string'
+            )
+            .map((b) => String(b.text))
+            .join('\n')
+            .trim();
+          finished = true;
+          break;
+        }
+
+        messages.push({ role: 'assistant', content: blocks });
+        const resultBlocks = toolUseBlocks.map((block) => {
+          const id = typeof block.id === 'string' ? block.id : `toolu_${roundsUsed}`;
+          const name = typeof block.name === 'string' ? block.name : '';
+          const toolResult = executeAndTrackTool(
+            name,
+            block.input,
+            currentInputsRef,
+            toolCalls,
+            params.onPatchApplied,
+            params.onToolExecuted
+          );
+          return {
+            type: 'tool_result',
+            tool_use_id: id,
+            content: JSON.stringify(toolResult),
+            is_error: !toolResult.ok,
+          };
+        });
+        messages.push({ role: 'user', content: resultBlocks });
+      }
+
+      if (!finished) {
+        throw new Error(`도구 호출 최대 횟수(${MAX_TOOL_ROUNDS}회)를 초과해 중단되었습니다.`);
+      }
+      break;
     }
 
-    if (!finished) {
-      throw new Error(`도구 호출 최대 횟수(${MAX_TOOL_ROUNDS}회)를 초과해 중단되었습니다.`);
+    default: {
+      throw new Error('지원하지 않는 AI 제공자입니다.');
     }
   }
 
+  const scrubbedReplyText = scrubApiKey(replyText, apiKey);
   const usedCorporateTool = toolCalls.some((c) => c.name === 'diagnose_corporate_and_tax_cliffs');
-  const guardrail = checkAssistantOutputGuardrails(replyText, {
-    includesCorporateGuidance: usedCorporateTool || /법인|성실신고|임원\s*보수/.test(replyText),
-    includesSincereFiling: /성실신고/.test(replyText),
+  const guardrail = checkAssistantOutputGuardrails(scrubbedReplyText, {
+    includesCorporateGuidance: usedCorporateTool || /법인|성실신고|임원\s*보수/.test(scrubbedReplyText),
+    includesSincereFiling: /성실신고/.test(scrubbedReplyText),
     hasUserInputText: params.userMessage,
   });
 
   return {
-    replyText: replyText || '응답 텍스트가 비어 있습니다. 조건을 조금 더 구체적으로 입력해 주세요.',
+    replyText: scrubbedReplyText || '응답 텍스트가 비어 있습니다. 조건을 조금 더 구체적으로 입력해 주세요.',
     toolCalls,
     guardrail,
     roundsUsed,
@@ -643,10 +703,14 @@ export function runDeterministicQuickAction(
   }
 
   if (actionId === 'retire_plus_2y') {
-    const nextAge = Math.min(80, (inputs.transition.targetRetirementAgeSelf ?? 60) + 2);
+    const baseRetireAge = inputs.transition.targetRetirementAgeSelf ?? 60;
+    const targetRetireAge = Math.min(80, baseRetireAge + 2);
+    const deltaYears = targetRetireAge - baseRetireAge;
+    const deltaLabel = deltaYears === 0 ? '이미 상한 80세' : `+${deltaYears}년`;
+    const variantLabel = `은퇴 ${targetRetireAge}세 (${deltaLabel})`;
     const result = executeTool('compare_what_if', {
       baselineInputs: inputs,
-      variants: [{ label: `은퇴 ${nextAge}세 (+2년)`, patch: { transition: { targetRetirementAgeSelf: nextAge } } }],
+      variants: [{ label: variantLabel, patch: { transition: { targetRetirementAgeSelf: targetRetireAge } } }],
       includeMc: true,
     });
     if (!result.ok) {
@@ -667,7 +731,7 @@ export function runDeterministicQuickAction(
         ? `${v.deltaFromBaseline.survivalProbabilityPercent >= 0 ? '+' : ''}${v.deltaFromBaseline.survivalProbabilityPercent}%p`
         : '-';
     const summary = [
-      `비교안: 은퇴 ${nextAge}세 (+2년)`,
+      `비교안: ${variantLabel}`,
       `100세 순자산 변화: ${deltaNet}`,
       `지속가능 월 생활비 변화: ${deltaMonthly}`,
       `생존확률 변화: ${deltaSurv} (고갈 전이: ${v?.deltaFromBaseline?.depletionTransition ?? 'none'})`,
@@ -687,9 +751,13 @@ export function runDeterministicQuickAction(
       };
     }
     const d = result.data as Record<string, any>;
+    const livingCutLine =
+      d.livingCut === null && !d.livingCutFormatted
+        ? '생활비 조정안: 미적용 (현 조건 기준 산출 불가)'
+        : `생활비 조정안: 월 ${d.livingCutFormatted ?? formatWonCompact(d.livingCut)} 감액`;
     const summary = [
       `현재 생존확률: ${d.survivalProbabilityPercent ?? '-'}% · 월 여유/부족: ${d.monthlyBufferFormatted ?? formatWonCompact(d.monthlyBuffer)}`,
-      `생활비 조정안: 월 ${d.livingCutFormatted ?? formatWonCompact(d.livingCut)} 감액`,
+      livingCutLine,
       `은퇴 시기 조정안: +${d.retireDelayYears ?? 0}년 연기`,
       d.savingsApplicable
         ? `추가 저축안: 월 ${d.extraMonthlySavingsFormatted ?? formatWonCompact(d.extraMonthlySavings)}`
@@ -722,7 +790,9 @@ export function runDeterministicQuickAction(
       spouseDep
         ? `배우자 피부양자: ${spouseDep.eligible ? `유지 가능 (여유 ${formatWonCompact(spouseDep.headroom)})` : '탈락 위험'}`
         : '',
-      typeof monthlyFee === 'number' ? `예상 지역건보료(월): ${formatWonCompact(monthlyFee)}` : '',
+      typeof monthlyFee === 'number' && Number.isFinite(monthlyFee)
+        ? `예상 지역건보료(월): ${Math.round(monthlyFee).toLocaleString('ko-KR')}원`
+        : '',
     ].filter(Boolean);
     return {
       actionId,
@@ -782,4 +852,64 @@ export function runDeterministicQuickAction(
     summary: `파일명: ${d.filename}\n크기: ${d.byteLength} bytes · 왕복 정합성 검증: ${d.roundTripVerified ? 'PASS (오차 0원)' : '확인 필요'}`,
     result,
   };
+}
+
+/**
+ * Advances InterviewState canonically from a completed @nestway/agent tool call.
+ * Uses extractAnsweredTier1Slots directly on the validated patch object (never loose changedFields mapping)
+ * and handles apply_preset when patch_profile was called with presetId.
+ */
+export function advanceInterviewFromToolCall(
+  baseState: InterviewState,
+  toolName: AgentToolName,
+  result: ToolResult,
+  toolArgs?: Record<string, unknown>
+): InterviewState {
+  if (!result.ok || !isPlainRecord(result.data)) return baseState;
+  let nextState = baseState;
+
+  if (toolName === 'patch_profile') {
+    const appliedPresetId =
+      typeof result.data.appliedPresetId === 'string' ? result.data.appliedPresetId : undefined;
+    if (appliedPresetId) {
+      nextState = advanceInterviewState(nextState, {
+        type: 'apply_preset',
+        presetId: appliedPresetId,
+      });
+    }
+
+    const slotsToMark = new Set<Tier1Slot>();
+    if (toolArgs && isPlainRecord(toolArgs.patch)) {
+      for (const s of extractAnsweredTier1Slots(toolArgs.patch as Parameters<typeof extractAnsweredTier1Slots>[0])) {
+        slotsToMark.add(s);
+      }
+    }
+    if (toolArgs && Array.isArray(toolArgs.answeredSlots)) {
+      for (const s of toolArgs.answeredSlots) {
+        if (typeof s === 'string') slotsToMark.add(s as Tier1Slot);
+      }
+    }
+    if (slotsToMark.size > 0) {
+      if (nextState.stage === 'welcome') {
+        nextState = advanceInterviewState(nextState, { type: 'start_tier1' });
+      }
+      nextState = advanceInterviewState(nextState, {
+        type: 'answer_slots',
+        slots: Array.from(slotsToMark),
+      });
+    }
+    return nextState;
+  }
+
+  if (toolName === 'run_retirement_diagnosis') {
+    const triggeredBranches = Array.isArray(result.data.triggeredTier2Branches)
+      ? (result.data.triggeredTier2Branches as Tier2Branch[])
+      : [];
+    return advanceInterviewState(nextState, {
+      type: 'complete_diagnosis',
+      triggeredBranches,
+    });
+  }
+
+  return baseState;
 }

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createInterviewState, type InterviewState } from '@nestway/agent';
 import { ActionGuideView, type AnalysisTileKey } from './components/ActionGuideView';
 import { AiOnboardingChat } from './components/AiOnboardingChat';
@@ -98,7 +98,7 @@ export const App: React.FC = () => {
     }
   }, [inputs]);
 
-  const notify = (msg: string, ms = 2500) => {
+  const notify = useCallback((msg: string, ms = 2500) => {
     if (noticeTimerRef.current !== null) {
       window.clearTimeout(noticeTimerRef.current);
     }
@@ -107,7 +107,7 @@ export const App: React.FC = () => {
       setSyncNotice('');
       noticeTimerRef.current = null;
     }, ms);
-  };
+  }, []);
 
   const handleExportScenario = () => {
     const blob = new Blob([serializeScenario(inputs)], { type: 'application/json;charset=utf-8' });
@@ -122,15 +122,19 @@ export const App: React.FC = () => {
     notify('✓ 시나리오 저장됨');
   };
 
-  const applyExternalInputs = (next: SimulationInputs, notice?: string) => {
+  const applyExternalInputs = useCallback((next: SimulationInputs, notice?: string) => {
     setInputs(next);
     setExternalSyncVersion((v) => v + 1);
     if (notice) notify(notice);
-  };
+  }, [notify]);
 
-  const handleAppendMessage = (msg: ChatMessageItem) => {
+  const handleAppendMessage = useCallback((msg: ChatMessageItem) => {
     setChatMessages((prev) => [...prev, msg]);
-  };
+  }, []);
+
+  const closeCopilot = useCallback(() => setCopilotOpen(false), []);
+  const closeByokModal = useCallback(() => setByokModalOpen(false), []);
+  const openByokModal = useCallback(() => setByokModalOpen(true), []);
 
   const handleSubModeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
@@ -310,6 +314,7 @@ export const App: React.FC = () => {
                     role="tab"
                     className="wizard-subtoggle-tab"
                     aria-selected={wizardSubMode === 'chat'}
+                    aria-controls="wizard-panel-chat"
                     tabIndex={wizardSubMode === 'chat' ? 0 : -1}
                     onClick={() => setWizardSubMode('chat')}
                   >
@@ -322,6 +327,7 @@ export const App: React.FC = () => {
                     role="tab"
                     className="wizard-subtoggle-tab"
                     aria-selected={wizardSubMode === 'manual'}
+                    aria-controls="wizard-panel-manual"
                     tabIndex={wizardSubMode === 'manual' ? 0 : -1}
                     onClick={() => setWizardSubMode('manual')}
                   >
@@ -344,7 +350,7 @@ export const App: React.FC = () => {
                     onUpdateInterviewState={setInterviewState}
                     onAppendMessage={handleAppendMessage}
                     onApplyExternalInputs={applyExternalInputs}
-                    onOpenByokSettings={() => setByokModalOpen(true)}
+                    onOpenByokSettings={openByokModal}
                     onSwitchToManual={(targetStep) => {
                       if (targetStep !== undefined) setWizardStep(targetStep);
                       setWizardSubMode('manual');
@@ -427,10 +433,12 @@ export const App: React.FC = () => {
         interviewState={interviewState}
         messages={chatMessages}
         byokConfig={byokConfig}
-        onClose={() => setCopilotOpen(false)}
+        byokModalOpen={byokModalOpen}
+        onClose={closeCopilot}
         onApplyExternalInputs={applyExternalInputs}
         onAppendMessage={handleAppendMessage}
-        onOpenByokSettings={() => setByokModalOpen(true)}
+        onUpdateInterviewState={setInterviewState}
+        onOpenByokSettings={openByokModal}
         onSwitchToBriefing={() => {
           setBriefingStep(1);
           setAppMode('briefing');
@@ -441,7 +449,7 @@ export const App: React.FC = () => {
       <ByokSettingsModal
         open={byokModalOpen}
         config={byokConfig}
-        onClose={() => setByokModalOpen(false)}
+        onClose={closeByokModal}
         onChangeConfig={setByokConfig}
       />
     </div>

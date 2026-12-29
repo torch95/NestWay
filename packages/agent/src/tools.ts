@@ -348,10 +348,16 @@ function execPatchProfile(args: Record<string, unknown>) {
     const validSlots: Tier1Slot[] = [];
     for (const s of args.answeredSlots) {
       if (typeof s !== 'string' || !allowedSlots.has(s)) {
-        const slotLabel =
-          typeof s === 'string'
-            ? s.slice(0, 64)
-            : (JSON.stringify(s)?.slice(0, 64) ?? typeof s);
+        let slotLabel: string;
+        if (typeof s === 'string') {
+          slotLabel = s.slice(0, 64);
+        } else {
+          try {
+            slotLabel = JSON.stringify(s)?.slice(0, 64) ?? typeof s;
+          } catch {
+            slotLabel = '[invalid-slot]';
+          }
+        }
         throw new ValidationError(
           'INVALID_SLOT',
           `알 수 없는 Tier 1 슬롯 "${slotLabel}" 입니다. 허용: ${TIER1_SLOTS.join(', ')}`

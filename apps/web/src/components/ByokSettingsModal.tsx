@@ -8,8 +8,8 @@ import {
   clearByokConfig,
   isByokConfigured,
   saveByokConfig,
+  validateByokConfig,
 } from '../lib/byokStorage';
-import { validateModelName } from '../lib/aiClient';
 
 export interface ByokSettingsModalProps {
   open: boolean;
@@ -33,26 +33,35 @@ export const ByokSettingsModal: React.FC<ByokSettingsModalProps> = ({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const firstInputRef = useRef<HTMLSelectElement | null>(null);
   const prevFocusRef = useRef<HTMLElement | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+  const onCloseRef = useRef(onClose);
+  const configRef = useRef(config);
+
+  onCloseRef.current = onClose;
+  configRef.current = config;
 
   useEffect(() => {
     if (!open) return;
     prevFocusRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const nextProvider = config?.provider ?? 'gemini';
+    const currentConfig = configRef.current;
+    const nextProvider = currentConfig?.provider ?? 'gemini';
     setProvider(nextProvider);
-    setModel(config?.model ?? DEFAULT_BYOK_MODELS[nextProvider]);
-    setApiKey(config?.apiKey ?? '');
+    setModel(currentConfig?.model ?? DEFAULT_BYOK_MODELS[nextProvider]);
+    setApiKey(currentConfig?.apiKey ?? '');
     setError('');
     setStatusMsg('');
 
-    const timer = window.setTimeout(() => {
+    const focusTimer = window.setTimeout(() => {
       firstInputRef.current?.focus();
     }, 0);
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        onCloseRef.current();
         return;
       }
       if (e.key === 'Tab' && dialogRef.current) {
@@ -72,13 +81,17 @@ export const ByokSettingsModal: React.FC<ByokSettingsModalProps> = ({
       }
     };
 
-    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('keydown', handleKeyDown, true);
     return () => {
-      window.clearTimeout(timer);
-      document.removeEventListener('keydown', handleKeyDown);
+      window.clearTimeout(focusTimer);
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      document.removeEventListener('keydown', handleKeyDown, true);
       prevFocusRef.current?.focus();
     };
-  }, [open, config, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -93,26 +106,32 @@ export const ByokSettingsModal: React.FC<ByokSettingsModalProps> = ({
     e.preventDefault();
     setError('');
     setStatusMsg('');
-    const trimmedKey = apiKey.trim();
-    if (!trimmedKey) {
-      setError('API 키를 입력하거나 "키 삭제" 버튼으로 비워 주세요.');
+    const validated = validateByokConfig({ provider, model, apiKey });
+    if (!validated.ok) {
+      setError(validated.error);
       return;
     }
-    let validModel = model.trim() || DEFAULT_BYOK_MODELS[provider];
-    try {
-      validModel = validateModelName(validModel);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '유효하지 않은 모델 이름입니다.');
-      return;
+    const saved = saveByokConfig(validated.config);
+    onChangeConfig(validated.config);
+    setStatusMsg(
+      saved
+        ? '현재 브라우저 탭(sessionStorage)에 저장되었습니다.'
+        : '메모리에 적용되었습니다 (sessionStorage 사용 불가).'
+    );
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
     }
-    const nextConfig: ByokConfig = { provider, model: validModel, apiKey: trimmedKey };
-    const saved = saveByokConfig(nextConfig);
-    onChangeConfig(nextConfig);
-    setStatusMsg(saved ? '현재 브라우저 탭(sessionStorage)에 저장되었습니다.' : '메모리에 적용되었습니다 (sessionStorage 사용 불가).');
-    window.setTimeout(() => onClose(), 250);
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      onCloseRef.current();
+    }, 250);
   };
 
   const handleClear = () => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
     clearByokConfig();
     setApiKey('');
     setError('');

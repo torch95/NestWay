@@ -9,6 +9,7 @@ import type { SimulationInputs } from '@nestway/engine';
 import {
   type ChatMessageItem,
   type QuickActionId,
+  advanceInterviewFromToolCall,
   checkUserInputPii,
   runByokChatTurn,
   runDeterministicQuickAction,
@@ -25,9 +26,11 @@ export interface CopilotDrawerProps {
   interviewState: InterviewState;
   messages: ChatMessageItem[];
   byokConfig: ByokConfig | null;
+  byokModalOpen?: boolean;
   onClose: () => void;
   onApplyExternalInputs: (next: SimulationInputs, notice?: string) => void;
   onAppendMessage: (msg: ChatMessageItem) => void;
+  onUpdateInterviewState?: (next: InterviewState) => void;
   onOpenByokSettings: () => void;
   onSwitchToBriefing?: () => void;
 }
@@ -57,9 +60,11 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
   interviewState,
   messages,
   byokConfig,
+  byokModalOpen = false,
   onClose,
   onApplyExternalInputs,
   onAppendMessage,
+  onUpdateInterviewState,
   onOpenByokSettings,
   onSwitchToBriefing,
 }) => {
@@ -68,10 +73,16 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [pendingPiiTypes, setPendingPiiTypes] = useState<string[] | null>(null);
 
+  const drawerRef = useRef<HTMLElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const prevFocusRef = useRef<HTMLElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const byokModalOpenRef = useRef(byokModalOpen);
+
+  onCloseRef.current = onClose;
+  byokModalOpenRef.current = byokModalOpen;
 
   const byokReady = isByokConfigured(byokConfig);
 
@@ -84,9 +95,28 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
     }, 0);
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (byokModalOpenRef.current || document.querySelector('.byok-modal-backdrop')) {
+        return;
+      }
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
+        return;
+      }
+      if (e.key === 'Tab' && drawerRef.current) {
+        const focusable = drawerRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     document.addEventListener('keydown', handleKeyDown);
@@ -96,7 +126,7 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
       abortRef.current?.abort();
       prevFocusRef.current?.focus();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   useEffect(() => {
     if (open) {
@@ -105,6 +135,7 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
   }, [open, messages.length]);
 
   const handleQuickAction = (actionId: QuickActionId, label: string) => {
+    if (isSending) return;
     setErrorMsg('');
     onAppendMessage({
       id: makeMsgId(),
@@ -127,6 +158,7 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
   };
 
   const sendToByok = async (text: string) => {
+    if (isSending) return;
     if (!byokConfig || !isByokConfigured(byokConfig)) {
       onOpenByokSettings();
       return;
@@ -145,6 +177,7 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
 
     const controller = new AbortController();
     abortRef.current = controller;
+    let runningState = interviewState;
     const history = messages
       .filter((m) => !m.error)
       .slice(-10)
@@ -156,10 +189,17 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
         history,
         userMessage: text,
         currentInputs: inputs,
-        interviewStatus: getInterviewStatus(interviewState),
+        interviewStatus: getInterviewStatus(runningState),
         signal: controller.signal,
         onPatchApplied: (nextInputs) => {
           onApplyExternalInputs(nextInputs, '✓ 코파일럿이 입력값을 업데이트했습니다');
+        },
+        onToolExecuted: (toolName, result, toolArgs) => {
+          const updated = advanceInterviewFromToolCall(runningState, toolName, result, toolArgs);
+          if (updated !== runningState) {
+            runningState = updated;
+            onUpdateInterviewState?.(updated);
+          }
         },
       });
       onAppendMessage({
@@ -213,6 +253,7 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
         />
       )}
       <aside
+        ref={drawerRef}
         className={`copilot-drawer ${open ? 'is-open' : ''}`}
         role="dialog"
         aria-modal="true"
@@ -256,6 +297,7 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
                   key={a.id}
                   type="button"
                   className="btn copilot-chip"
+                  disabled={isSending}
                   onClick={() => handleQuickAction(a.id, a.label)}
                 >
                   {a.label}
@@ -265,9 +307,10 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
                 <button
                   type="button"
                   className="btn copilot-chip"
+                  disabled={isSending}
                   onClick={() => {
                     onSwitchToBriefing();
-                    onClose();
+                    onCloseRef.current();
                   }}
                 >
                   브리핑 보기 →
@@ -349,7 +392,10 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
           <textarea
             rows={2}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              if (pendingPiiTypes) setPendingPiiTypes(null);
+            }}
             placeholder={
               byokReady
                 ? '현재 입력값 기준으로 질문하거나 수정을 요청하세요...'
