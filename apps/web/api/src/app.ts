@@ -115,7 +115,7 @@ function scrubValueSecrets(
   if (depth >= 16) return '[MAX_DEPTH]';
   if (seen.has(value)) return '[CIRCULAR_OR_SHARED]';
   seen.add(value);
-  if (ArrayBuffer.isView(value) || utilTypes.isAnyArrayBuffer(value)) {
+  if (ArrayBuffer.isView(value) || utilTypes.isAnyArrayBuffer(value) || utilTypes.isProxy(value)) {
     return '[NON_PLAIN_OBJECT]';
   }
   let toJsonFn: unknown;

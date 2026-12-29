@@ -2295,6 +2295,85 @@ async function main() {
     );
   });
 
+  await test('R7 regression: Proxy-wrapped Buffer/cross-realm ArrayBuffer blocked and scrubSecret %2B fast-path', async () => {
+    const secretKey = 'sk-r7-PROXY_WRAPPED_BINARY_SECRET_778899';
+    const rawBytes = Array.from(Buffer.from(secretKey, 'utf8'));
+    const rawBytesJson = JSON.stringify(rawBytes);
+
+    await withServer(
+      {
+        config: {
+          nodeEnv: 'development',
+          allowDevNoTurnstile: true,
+          sessionSecret: TEST_SESSION_SECRET,
+          proTokenSecret: TEST_PRO_SECRET,
+          apiKeys: { gemini: secretKey, openai: '', anthropic: '' },
+        },
+        llmAdapter: {
+          async runTurn(input) {
+            const proxiedBuffer = new Proxy(Buffer.from(secretKey, 'utf8'), {
+              get(t, p) {
+                const v = Reflect.get(t, p);
+                return typeof v === 'function' ? v.bind(t) : v;
+              },
+            });
+
+            const crossRealmAb = vm.runInNewContext(`new ArrayBuffer(${rawBytes.length})`) as ArrayBuffer;
+            new Uint8Array(crossRealmAb).set(rawBytes);
+            Object.defineProperty(crossRealmAb, 'toJSON', {
+              value: () => Array.from(new Uint8Array(crossRealmAb)),
+            });
+            const proxiedCrossRealmAb = new Proxy(crossRealmAb, {});
+
+            input.callbacks?.onTool?.('patch_profile', true, {
+              args: { proxiedBuffer, proxiedCrossRealmAb },
+              result: { ok: true },
+            });
+            return {
+              replyText: 'ok',
+              toolCalls: [{ name: 'patch_profile', ok: true }],
+              guardrail: { safe: true, warnings: [], requiredDisclaimer: 'd', detectedPiiTypes: [] },
+              latestInputs: input.currentInputs,
+              roundsUsed: 1,
+            };
+          },
+        },
+      },
+      async (port) => {
+        const res = await rawRequest(
+          port,
+          'POST',
+          '/api/ai/onboarding',
+          { 'Content-Type': 'application/json' },
+          JSON.stringify({ userMessage: '테스트' })
+        );
+        assert.equal(res.status, 200);
+        assert(!res.text.includes(secretKey), 'must not leak raw secret');
+        assert(!res.text.includes(rawBytesJson), 'must not leak raw proxied binary bytes');
+        const toolEv = parseSseEvents(res.text).find((e) => e.event === 'tool');
+        assert(toolEv, 'tool event expected');
+        const args = toolEv.data.args as Record<string, unknown>;
+        assert.equal(args.proxiedBuffer, '[NON_PLAIN_OBJECT]');
+        assert.equal(args.proxiedCrossRealmAb, '[NON_PLAIN_OBJECT]');
+      }
+    );
+
+    // 512-char %2B-dense key against JSON.stringify(DEFAULT_SIMULATION_INPUTS) (no '%') stays fast
+    const denseKey = '%2B'.repeat(170) + 'ab';
+    assert.equal(denseKey.length, 512);
+    const defaultInputsJson = JSON.stringify(DEFAULT_SIMULATION_INPUTS);
+    assert(!defaultInputsJson.includes('%'), 'fixture must not contain %');
+    const t0 = performance.now();
+    const unchanged = scrubSecret(defaultInputsJson, denseKey);
+    const elapsed = performance.now() - t0;
+    assert.equal(unchanged, defaultInputsJson);
+    assert(elapsed < 50, `512-char %2B-dense scrubSecret took ${elapsed.toFixed(2)}ms (expected < 50ms)`);
+
+    // Lowercase %2b must still be redacted when '%' IS present in the text
+    const lowerHit = denseKey.replace(/%2B/g, '%2b');
+    assert.equal(scrubSecret(`echo=${lowerHit}!`, denseKey), 'echo=[REDACTED_KEY]!');
+  });
+
   console.log(`Phase 3 API tests passed (${passed} checks).`);
 }
 

@@ -233,7 +233,9 @@ export function scrubSecret(text: string, secret: string): string {
   let scrubbed = safeText;
   for (const variant of ordered) {
     if (variant.includes('%')) {
-      scrubbed = scrubbed.replace(buildPercentEncodedRegex(variant), '[REDACTED_KEY]');
+      if (scrubbed.length >= variant.length && scrubbed.includes('%')) {
+        scrubbed = scrubbed.replace(buildPercentEncodedRegex(variant), '[REDACTED_KEY]');
+      }
     } else {
       scrubbed = scrubbed.split(variant).join('[REDACTED_KEY]');
     }
