@@ -2518,6 +2518,191 @@ async function main() {
     );
   });
 
+  await test('R9 regression: Array map/species/toJSON, sparse array, Error instanceof/message traps & normal values', async () => {
+    const secretKey = 'sk-r9-ARRAY_ERROR_TRAP_SECRET_556677';
+    const rawBytes = Array.from(Buffer.from(secretKey, 'utf8'));
+    const rawBytesJson = JSON.stringify(rawBytes);
+    const rawBytesCsv = rawBytes.join(',');
+
+    let protoTraps = 0;
+    let getTraps = 0;
+    let mapCalls = 0;
+    let toJsonCalls = 0;
+    let speciesCalls = 0;
+    let onToolMs = -1;
+
+    await withServer(
+      {
+        config: {
+          nodeEnv: 'development',
+          allowDevNoTurnstile: true,
+          sessionSecret: TEST_SESSION_SECRET,
+          proTokenSecret: TEST_PRO_SECRET,
+          apiKeys: { gemini: secretKey, openai: '', anthropic: '' },
+        },
+        llmAdapter: {
+          async runTurn(input) {
+            class SubArrayToJson extends Array<unknown> {
+              toJSON() {
+                toJsonCalls += 1;
+                return rawBytes;
+              }
+            }
+            class SubArrayMap extends Array<unknown> {
+              map<U>(): U[] {
+                mapCalls += 1;
+                return [secretKey] as unknown as U[];
+              }
+            }
+            const subArrayToJson = new SubArrayToJson(secretKey);
+            const subArrayMap = new SubArrayMap(secretKey);
+
+            const plainArrOwnMap: unknown[] = [secretKey];
+            (plainArrOwnMap as unknown as { map: () => string }).map = () => {
+              mapCalls += 1;
+              return secretKey;
+            };
+
+            const plainArrSpecies: unknown[] = [secretKey];
+            Object.defineProperty(plainArrSpecies, 'constructor', {
+              value: Object.defineProperty({}, Symbol.species, {
+                get() {
+                  speciesCalls += 1;
+                  return Array;
+                },
+              }),
+            });
+
+            const createVmArrOwnMap = vm.runInNewContext(
+              '(s, onMap) => { const a = [s]; a.map = () => { onMap(); return s; }; return a; }'
+            ) as (s: string, onMap: () => void) => unknown[];
+            const vmArrOwnMap = createVmArrOwnMap(secretKey, () => {
+              mapCalls += 1;
+            });
+            const createVmSubArrToJson = vm.runInNewContext(
+              '(s, b, onToJson) => { class Sub extends Array { toJSON() { onToJson(); return b; } } return new Sub(s); }'
+            ) as (s: string, b: number[], onToJson: () => void) => unknown[];
+            const vmSubArrToJson = createVmSubArrToJson(secretKey, rawBytes, () => {
+              toJsonCalls += 1;
+            });
+
+            const sparseArr = new Array(200_000);
+
+            const revocable = Proxy.revocable({}, {});
+            revocable.revoke();
+            const fromRevokedProxy = Object.create(revocable.proxy);
+
+            const proxyWithGetProtoTrap = new Proxy(
+              {},
+              {
+                getPrototypeOf(t) {
+                  protoTraps += 1;
+                  return Reflect.getPrototypeOf(t);
+                },
+                get(t, p, r) {
+                  getTraps += 1;
+                  return Reflect.get(t, p, r);
+                },
+              }
+            );
+            const fromTrappingProxy = Object.create(proxyWithGetProtoTrap);
+
+            class ErrorWithBytesMessage extends Error {}
+            Object.defineProperty(ErrorWithBytesMessage.prototype, 'message', {
+              get() {
+                return rawBytes;
+              },
+            });
+            const errBytesMsg = new ErrorWithBytesMessage();
+
+            const createVmError = vm.runInNewContext(
+              '(s) => new Error(`vm-err-${s}`)'
+            ) as (s: string) => Error;
+            const crossRealmErr = createVmError(secretKey);
+
+            const nullProtoPlain = Object.create(null) as Record<string, unknown>;
+            nullProtoPlain.ok = 'safe';
+            nullProtoPlain.k = secretKey;
+
+            const validDate = new Date('2026-08-01T00:00:00.000Z');
+            const fnLeak = () => secretKey;
+
+            const t0 = performance.now();
+            input.callbacks?.onTool?.('patch_profile', true, {
+              args: {
+                subArrayToJson,
+                subArrayMap,
+                plainArrOwnMap,
+                plainArrSpecies,
+                vmArrOwnMap,
+                vmSubArrToJson,
+                sparseArr,
+                fromRevokedProxy,
+                fromTrappingProxy,
+                errBytesMsg,
+                crossRealmErr,
+                fnLeak,
+                normalArr: [1, 'ok', secretKey],
+                nullProtoPlain,
+                plainObj: { a: 1, b: secretKey },
+                validDate,
+              },
+              result: { ok: true },
+            });
+            onToolMs = performance.now() - t0;
+
+            return {
+              replyText: 'ok',
+              toolCalls: [{ name: 'patch_profile', ok: true }],
+              guardrail: { safe: true, warnings: [], requiredDisclaimer: 'd', detectedPiiTypes: [] },
+              latestInputs: input.currentInputs,
+              roundsUsed: 1,
+            };
+          },
+        },
+      },
+      async (port) => {
+        const res = await rawRequest(
+          port,
+          'POST',
+          '/api/ai/onboarding',
+          { 'Content-Type': 'application/json' },
+          JSON.stringify({ userMessage: '테스트' })
+        );
+        assert.equal(res.status, 200);
+        assert(!res.text.includes(secretKey), 'must not leak raw secret');
+        assert(!res.text.includes(rawBytesJson), 'must not leak raw byte array JSON');
+        assert(!res.text.includes(rawBytesCsv), 'must not leak raw byte array CSV');
+        assert.equal(protoTraps, 0, 'expected zero getPrototypeOf traps');
+        assert.equal(getTraps, 0, 'expected zero get traps');
+        assert.equal(mapCalls, 0, 'expected zero custom map invocations');
+        assert.equal(toJsonCalls, 0, 'expected zero subclass toJSON invocations');
+        assert.equal(speciesCalls, 0, 'expected zero Symbol.species reads');
+        assert(onToolMs >= 0 && onToolMs < 50, `Expected fast scrub (<50ms), got ${onToolMs.toFixed(2)}ms`);
+
+        const toolEv = parseSseEvents(res.text).find((e) => e.event === 'tool');
+        assert(toolEv, 'tool event expected');
+        const args = toolEv.data.args as Record<string, unknown>;
+        assert.deepEqual(args.subArrayToJson, ['[REDACTED_KEY]']);
+        assert.deepEqual(args.subArrayMap, ['[REDACTED_KEY]']);
+        assert.deepEqual(args.plainArrOwnMap, ['[REDACTED_KEY]']);
+        assert.deepEqual(args.plainArrSpecies, ['[REDACTED_KEY]']);
+        assert.deepEqual(args.vmArrOwnMap, ['[REDACTED_KEY]']);
+        assert.deepEqual(args.vmSubArrToJson, ['[REDACTED_KEY]']);
+        assert.equal(args.sparseArr, '[UNSERIALIZABLE]');
+        assert.equal(args.fromRevokedProxy, '[NON_PLAIN_OBJECT]');
+        assert.equal(args.fromTrappingProxy, '[NON_PLAIN_OBJECT]');
+        assert.equal(args.errBytesMsg, '[UNSERIALIZABLE]');
+        assert.equal(args.crossRealmErr, 'vm-err-[REDACTED_KEY]');
+        assert.equal('fnLeak' in args, false);
+        assert.deepEqual(args.normalArr, [1, 'ok', '[REDACTED_KEY]']);
+        assert.deepEqual(args.nullProtoPlain, { ok: 'safe', k: '[REDACTED_KEY]' });
+        assert.deepEqual(args.plainObj, { a: 1, b: '[REDACTED_KEY]' });
+        assert.equal(args.validDate, '2026-08-01T00:00:00.000Z');
+      }
+    );
+  });
+
   console.log(`Phase 3 API tests passed (${passed} checks).`);
 }
 

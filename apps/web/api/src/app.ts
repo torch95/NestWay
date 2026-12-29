@@ -109,6 +109,7 @@ function scrubValueSecrets(
   depth = 0,
   seen: WeakSet<object> = new WeakSet()
 ): unknown {
+  if (typeof value === 'function') return undefined;
   if (!secret) return value;
   if (typeof value === 'string') return scrubSecret(value, secret);
   if (value === null || typeof value !== 'object') return value;
@@ -124,7 +125,15 @@ function scrubValueSecrets(
   }
   if (Array.isArray(value)) {
     try {
-      return value.map((item) => scrubValueSecrets(item, secret, depth + 1, seen));
+      const len = value.length;
+      const out: unknown[] = [];
+      for (let i = 0; i < len; i += 1) {
+        if (!Object.prototype.hasOwnProperty.call(value, i)) {
+          return '[UNSERIALIZABLE]';
+        }
+        out.push(scrubValueSecrets(value[i], secret, depth + 1, seen));
+      }
+      return out;
     } catch {
       return '[UNSERIALIZABLE]';
     }
@@ -145,9 +154,10 @@ function scrubValueSecrets(
     return '[UNSERIALIZABLE]';
   }
   if (proto !== null && proto !== Object.prototype) {
-    if (value instanceof Error || utilTypes.isNativeError(value)) {
+    if (utilTypes.isNativeError(value)) {
       try {
-        return scrubSecret(String((value as Error).message), secret);
+        const msg = (value as Error).message;
+        return typeof msg === 'string' ? scrubSecret(msg, secret) : '[UNSERIALIZABLE]';
       } catch {
         return '[UNSERIALIZABLE]';
       }
@@ -170,7 +180,7 @@ function scrubValueSecrets(
   } catch {
     return '[UNSERIALIZABLE]';
   }
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null);
   for (const [k, v] of entries) {
     const safeKey = scrubSecret(k, secret);
     if (UNSAFE_OBJECT_KEYS.has(safeKey)) continue;
