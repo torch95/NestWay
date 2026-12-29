@@ -4,7 +4,15 @@ import {
   type ServerResponse,
   createServer,
 } from 'node:http';
-import { validateSimulationInputs } from '@nestway/agent';
+import {
+  TIER1_QUESTIONS,
+  TIER1_SLOTS,
+  type InterviewStage,
+  type InterviewStatus,
+  type Tier1Slot,
+  type Tier2Branch,
+  validateSimulationInputs,
+} from '@nestway/agent';
 import { DEFAULT_SIMULATION_INPUTS, type SimulationInputs } from '@nestway/engine';
 import { type ApiConfig, loadApiConfig } from './config';
 import { normalizeClaimedMime, runInMemoryOcrExtraction, type OcrHttpError } from './ocr';
@@ -78,7 +86,6 @@ function startSse(res: ServerResponse): void {
     ...SECURITY_HEADERS,
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-store',
-    Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
   });
   res.flushHeaders();
@@ -102,6 +109,80 @@ function sanitizeHistory(raw: unknown): SimpleChatTurn[] {
     out.push({ role: rec.role, content });
   }
   return out;
+}
+
+const VALID_STAGES: ReadonlySet<string> = new Set(['welcome', 'tier1', 'tier2', 'export']);
+const VALID_TIER1_SLOTS: ReadonlySet<string> = new Set(TIER1_SLOTS);
+const VALID_TIER2_BRANCHES: ReadonlySet<string> = new Set([
+  'plan_b',
+  'corporate',
+  'hi_dependent',
+  'portfolio_stress',
+  'estate',
+]);
+
+function sanitizeInterviewStatus(raw: unknown): InterviewStatus | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const stage: InterviewStage =
+    typeof rec.stage === 'string' && VALID_STAGES.has(rec.stage)
+      ? (rec.stage as InterviewStage)
+      : 'welcome';
+  const answeredSlots: Tier1Slot[] = Array.isArray(rec.answeredSlots)
+    ? rec.answeredSlots.filter((s): s is Tier1Slot => typeof s === 'string' && VALID_TIER1_SLOTS.has(s))
+    : [];
+  const answeredSet = new Set(answeredSlots);
+  const presetAppliedId =
+    typeof rec.presetAppliedId === 'string' && rec.presetAppliedId.length <= 64
+      ? rec.presetAppliedId
+      : null;
+  const missingTier1Slots: Tier1Slot[] = presetAppliedId
+    ? []
+    : TIER1_SLOTS.filter((slot) => !answeredSet.has(slot));
+  const nextQuestion =
+    stage === 'welcome'
+      ? TIER1_QUESTIONS[0]
+      : missingTier1Slots.length > 0
+        ? TIER1_QUESTIONS.find((q) => q.slot === missingTier1Slots[0]) ?? null
+        : null;
+  const triggeredBranches: Tier2Branch[] = Array.isArray(rec.triggeredBranches)
+    ? rec.triggeredBranches.filter(
+        (b): b is Tier2Branch => typeof b === 'string' && VALID_TIER2_BRANCHES.has(b)
+      )
+    : [];
+  const exploredBranches: Tier2Branch[] = Array.isArray(rec.exploredBranches)
+    ? rec.exploredBranches.filter(
+        (b): b is Tier2Branch => typeof b === 'string' && VALID_TIER2_BRANCHES.has(b)
+      )
+    : [];
+  const activeBranch: Tier2Branch | null =
+    typeof rec.activeBranch === 'string' && VALID_TIER2_BRANCHES.has(rec.activeBranch)
+      ? (rec.activeBranch as Tier2Branch)
+      : null;
+  const turnCount =
+    typeof rec.turnCount === 'number' && Number.isFinite(rec.turnCount) && rec.turnCount >= 0
+      ? Math.min(1000, Math.floor(rec.turnCount))
+      : 0;
+  const progressPercent =
+    typeof rec.progressPercent === 'number' && Number.isFinite(rec.progressPercent)
+      ? Math.max(0, Math.min(100, Math.round(rec.progressPercent)))
+      : 0;
+
+  return {
+    stage,
+    answeredSlots,
+    missingTier1Slots,
+    nextQuestion,
+    tier1Complete: missingTier1Slots.length === 0,
+    presetAppliedId,
+    diagnosisCompleted: Boolean(rec.diagnosisCompleted),
+    triggeredBranches,
+    exploredBranches,
+    activeBranch,
+    exported: Boolean(rec.exported),
+    turnCount,
+    progressPercent,
+  };
 }
 
 function resolveCurrentInputs(raw: unknown):
@@ -188,33 +269,53 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
       const providersConfigured = getProvidersConfigured(config);
       const anyProvider =
         providersConfigured.gemini || providersConfigured.openai || providersConfigured.anthropic;
+      const isProd = config.nodeEnv.trim().toLowerCase() === 'production';
       sendJson(res, 200, {
         status: 'ok',
         onboardingMaxTurns: config.onboardingMaxTurns,
         providersConfigured,
         ocrAvailable: anyProvider || hasCustomOcrAdapter,
-        turnstileRequired: Boolean(config.turnstileSecretKey) || (!config.allowDevNoTurnstile && !options.turnstileVerifier),
-        devMode: config.nodeEnv !== 'production',
+        turnstileRequired:
+          isProd ||
+          Boolean(config.turnstileSecretKey) ||
+          (!config.allowDevNoTurnstile && !options.turnstileVerifier),
+        devMode: !isProd,
       });
       return;
     }
 
-    // Rate limit mutating API endpoints
+    // Always rate limit mutating API endpoints by IP first (never trust raw session header).
     const clientIp = getClientIp(req);
-    const sessionHeader = getSingleHeader(req.headers, SESSION_HEADER);
-    const rateKey = sessionHeader ? `sess:${sessionHeader.slice(0, 32)}` : `ip:${clientIp}`;
-    if (!rateLimiter.check(rateKey)) {
+    if (!rateLimiter.check(`ip:${clientIp}`)) {
       sendJson(res, 429, {
         code: 'RATE_LIMITED',
         message: '요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.',
       });
       return;
     }
+    const sessionHeader = getSingleHeader(req.headers, SESSION_HEADER);
+    if (sessionHeader) {
+      const verifiedSession = sessionStore.verify(sessionHeader);
+      if (verifiedSession && !rateLimiter.check(`sess:${verifiedSession.sid}`)) {
+        sendJson(res, 429, {
+          code: 'RATE_LIMITED',
+          message: '요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.',
+        });
+        return;
+      }
+    }
 
     // 2. Free onboarding SSE endpoint
     if (pathname === '/api/ai/onboarding') {
       if (method !== 'POST') {
         sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', message: 'POST 메서드만 지원합니다.' });
+        return;
+      }
+      if (normalizeClaimedMime(getSingleHeader(req.headers, 'content-type')) !== 'application/json') {
+        sendJson(res, 415, {
+          code: 'UNSUPPORTED_MEDIA_TYPE',
+          message: 'Content-Type: application/json 헤더가 필요합니다.',
+        });
         return;
       }
       const bodyRes = await readBodyLimited(req, CHAT_BODY_MAX_BYTES);
@@ -242,6 +343,7 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
         return;
       }
       const history = sanitizeHistory(parsed.value.history);
+      const interviewStatus = sanitizeInterviewStatus(parsed.value.interviewStatus);
 
       // Select route BEFORE consuming turn/minting session so 503 doesn't waste quota.
       const route = selectModelRoute({
@@ -322,7 +424,9 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
 
       startSse(res);
       const abortController = new AbortController();
-      req.on('close', () => abortController.abort());
+      res.on('close', () => {
+        if (!res.writableEnded) abortController.abort();
+      });
 
       writeSseEvent(res, 'session', {
         token: sessionToken,
@@ -343,13 +447,20 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
           history,
           userMessage,
           currentInputs: inputsRes.inputs,
+          interviewStatus,
           timeoutMs: config.requestTimeoutMs,
           signal: abortController.signal,
           callbacks: {
-            onTool: (name, ok) => writeSseEvent(res, 'tool', { name, ok }),
+            onTool: (name, ok, meta) =>
+              writeSseEvent(res, 'tool', {
+                name,
+                ok,
+                ...(meta?.args ? { args: meta.args } : {}),
+                ...(meta?.result ? { result: meta.result } : {}),
+              }),
             onPatch: (inputs, changedFields, warnings) =>
               writeSseEvent(res, 'patch', { inputs, changedFields, warnings }),
-            onDelta: (text) => writeSseEvent(res, 'delta', { text }),
+            onDelta: (text) => writeSseEvent(res, 'delta', { text: scrubSecret(text, route.apiKey) }),
           },
         });
         writeSseEvent(res, 'done', {
@@ -396,6 +507,14 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
         return;
       }
 
+      if (normalizeClaimedMime(getSingleHeader(req.headers, 'content-type')) !== 'application/json') {
+        sendJson(res, 415, {
+          code: 'UNSUPPORTED_MEDIA_TYPE',
+          message: 'Content-Type: application/json 헤더가 필요합니다.',
+        });
+        return;
+      }
+
       const bodyRes = await readBodyLimited(req, CHAT_BODY_MAX_BYTES);
       if (!bodyRes.ok) {
         sendJson(res, bodyRes.status, { code: bodyRes.code, message: bodyRes.message });
@@ -421,6 +540,7 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
         return;
       }
       const history = sanitizeHistory(parsed.value.history);
+      const interviewStatus = sanitizeInterviewStatus(parsed.value.interviewStatus);
 
       const route = selectModelRoute({
         endpoint: 'copilot',
@@ -439,7 +559,9 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
 
       startSse(res);
       const abortController = new AbortController();
-      req.on('close', () => abortController.abort());
+      res.on('close', () => {
+        if (!res.writableEnded) abortController.abort();
+      });
 
       writeSseEvent(res, 'meta', {
         modelTier: route.tier,
@@ -455,13 +577,20 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
           history,
           userMessage,
           currentInputs: inputsRes.inputs,
+          interviewStatus,
           timeoutMs: config.requestTimeoutMs,
           signal: abortController.signal,
           callbacks: {
-            onTool: (name, ok) => writeSseEvent(res, 'tool', { name, ok }),
+            onTool: (name, ok, meta) =>
+              writeSseEvent(res, 'tool', {
+                name,
+                ok,
+                ...(meta?.args ? { args: meta.args } : {}),
+                ...(meta?.result ? { result: meta.result } : {}),
+              }),
             onPatch: (inputs, changedFields, warnings) =>
               writeSseEvent(res, 'patch', { inputs, changedFields, warnings }),
-            onDelta: (text) => writeSseEvent(res, 'delta', { text }),
+            onDelta: (text) => writeSseEvent(res, 'delta', { text: scrubSecret(text, route.apiKey) }),
           },
         });
         writeSseEvent(res, 'done', {
@@ -499,31 +628,10 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
       const proHeader = getSingleHeader(req.headers, PRO_TOKEN_HEADER);
       const proPayload = proHeader ? proVerifier.verify(proHeader) : null;
 
-      let authorized = Boolean(byok || proPayload);
-      if (!authorized) {
-        if (sessionHeader) {
-          const peek = sessionStore.peek(sessionHeader);
-          if (!peek) {
-            sendJson(res, 401, {
-              code: 'INVALID_SESSION',
-              message: '유효하지 않거나 만료된 온보딩 세션 토큰입니다.',
-            });
-            return;
-          }
-          if (peek.remainingTurns <= 0) {
-            sendJson(res, 429, {
-              code: 'ONBOARDING_TURN_CAP_REACHED',
-              message: ONBOARDING_CAP_MESSAGE_KR,
-            });
-            return;
-          }
-          authorized = true;
-        }
-      }
-      if (!authorized) {
+      if (!byok && !proPayload) {
         sendJson(res, 402, {
-          code: 'AUTH_REQUIRED',
-          message: 'OCR 자동입력은 유효한 온보딩 세션, Pro 토큰 또는 BYOK 키가 필요합니다.',
+          code: 'PRO_OR_BYOK_REQUIRED',
+          message: '이미지 OCR 자동입력은 Pro 토큰 또는 BYOK API 키 설정이 필요합니다.',
         });
         return;
       }
@@ -581,8 +689,42 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
         }
         currentInputs = inputsRes.inputs;
         claimedMimeType = normalizeClaimedMime(parsed.value.mimeType);
-        const cleanB64 = parsed.value.imageBase64.replace(/^data:[^;]+;base64,/i, '').trim();
-        imageBuffer = Buffer.from(cleanB64, 'base64');
+        const rawImageB64 = parsed.value.imageBase64.trim();
+        let b64Body = rawImageB64;
+        if (/^data:/i.test(rawImageB64)) {
+          const dataUrlMatch = rawImageB64.match(
+            /^data:(image\/(?:png|jpeg|webp));base64,([\s\S]*)$/i
+          );
+          if (!dataUrlMatch) {
+            sendJson(res, 415, {
+              code: 'UNSUPPORTED_DATA_URL',
+              message: 'data: URL은 image/png, image/jpeg, image/webp base64 형식만 허용됩니다.',
+            });
+            return;
+          }
+          const prefixMime = dataUrlMatch[1].toLowerCase();
+          if (prefixMime !== claimedMimeType) {
+            sendJson(res, 415, {
+              code: 'MIME_MISMATCH',
+              message: 'data: URL의 MIME 타입이 선언된 mimeType과 일치하지 않습니다.',
+            });
+            return;
+          }
+          b64Body = dataUrlMatch[2];
+        }
+        const compactB64 = b64Body.replace(/\s+/g, '');
+        if (
+          !compactB64 ||
+          compactB64.length % 4 !== 0 ||
+          !/^[A-Za-z0-9+/]+={0,2}$/.test(compactB64)
+        ) {
+          sendJson(res, 400, {
+            code: 'INVALID_BASE64',
+            message: 'imageBase64 값이 유효한 Base64 형식이 아닙니다.',
+          });
+          return;
+        }
+        imageBuffer = Buffer.from(compactB64, 'base64');
       } else {
         const bodyRes = await readBodyLimited(req, config.ocrMaxBytes);
         if (!bodyRes.ok) {
@@ -591,6 +733,11 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
         }
         imageBuffer = bodyRes.buffer;
       }
+
+      const abortController = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) abortController.abort();
+      });
 
       try {
         const result = await runInMemoryOcrExtraction({
@@ -601,6 +748,7 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
           route,
           maxBytes: config.ocrMaxBytes,
           timeoutMs: config.requestTimeoutMs,
+          signal: abortController.signal,
         });
         sendJson(res, 200, result);
       } catch (err) {

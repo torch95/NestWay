@@ -4,10 +4,12 @@ import {
   PII_MINIMIZATION_WARNING_KR,
   TIER1_QUESTIONS,
   TIER2_BRANCH_LABELS,
+  type AgentToolName,
   type InterviewEvent,
   type InterviewState,
   type Tier1Slot,
   type Tier2Branch,
+  type ToolResult,
   advanceInterviewState,
   detectTier2Branches,
   executeTool,
@@ -191,6 +193,7 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
   );
 
   const abortRef = useRef<AbortController | null>(null);
+  const ocrAbortRef = useRef<AbortController | null>(null);
   const status = useMemo(() => getInterviewStatus(interviewState), [interviewState]);
   const byokReady = isByokConfigured(byokConfig);
   const proxyAvailable = isProxyProviderAvailable(proxyHealth);
@@ -198,13 +201,14 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
     !byokReady && proxyTurnInfo !== null && proxyTurnInfo.remainingTurns <= 0;
   const chatEnabled = byokReady || (proxyAvailable && !onboardingExhausted);
   const ocrCanRun = Boolean(
-    proxyHealth?.ocrAvailable && (byokReady || proToken || (proxySessionToken && !onboardingExhausted))
+    (byokReady && proxyHealth?.status === 'ok') || (proToken && proxyHealth?.ocrAvailable)
   );
   const deferredPlan = useDeferredValue(plan);
 
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      ocrAbortRef.current?.abort();
     };
   }, []);
 
@@ -524,7 +528,10 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
   const handleOcrFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || isOcrLoading) return;
+    if (!file) return;
+    ocrAbortRef.current?.abort();
+    const controller = new AbortController();
+    ocrAbortRef.current = controller;
     setErrorMsg('');
     setOcrPreview(null);
     setIsOcrLoading(true);
@@ -535,12 +542,20 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
         sessionToken: proxySessionToken,
         proToken,
         byokPassThrough: byokReady && byokConfig ? byokConfig : null,
+        signal: controller.signal,
       });
-      setOcrPreview(result);
+      if (!controller.signal.aborted) {
+        setOcrPreview(result);
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '이미지 OCR 추출에 실패했습니다.');
+      if (!controller.signal.aborted) {
+        setErrorMsg(err instanceof Error ? err.message : '이미지 OCR 추출에 실패했습니다.');
+      }
     } finally {
-      setIsOcrLoading(false);
+      if (ocrAbortRef.current === controller) {
+        ocrAbortRef.current = null;
+        setIsOcrLoading(false);
+      }
     }
   };
 
@@ -626,16 +641,40 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
           history,
           userMessage: text,
           currentInputs: inputs,
+          interviewStatus: getInterviewStatus(runningState),
           sessionToken: proxySessionToken,
           turnstileToken: turnstileTokenInput.trim() || null,
           signal: controller.signal,
           onSession: (info) => {
+            setTurnstileTokenInput('');
             onUpdateProxySession?.(info);
           },
           onPatchApplied: (nextInputs) => {
             onApplyExternalInputs(nextInputs, '✓ AI 온보딩 대화로 입력 반영됨');
           },
-          onTool: (toolName) => {
+          onTool: (toolName, ok, meta) => {
+            if (!ok) return;
+            const toolResult: ToolResult = {
+              ok: true,
+              data: {
+                ...(meta?.result?.appliedPresetId
+                  ? { appliedPresetId: meta.result.appliedPresetId }
+                  : {}),
+                ...(meta?.result?.triggeredTier2Branches
+                  ? { triggeredTier2Branches: meta.result.triggeredTier2Branches }
+                  : {}),
+              },
+            };
+            const updated = advanceInterviewFromToolCall(
+              runningState,
+              toolName as AgentToolName,
+              toolResult,
+              meta?.args
+            );
+            if (updated !== runningState) {
+              runningState = updated;
+              onUpdateInterviewState(runningState);
+            }
             if (toolName === 'run_retirement_diagnosis') {
               setHasDiagnosis(true);
             }
@@ -654,7 +693,9 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '대화 요청에 실패했습니다.';
-      if (msg.includes('만료된 온보딩 세션')) {
+      const errCode = (err as { code?: unknown } | null)?.code;
+      if (errCode === 'INVALID_SESSION') {
+        setTurnstileTokenInput('');
         onClearProxySession?.();
       }
       setErrorMsg(msg);
@@ -760,7 +801,7 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
 
       <div className="ocr-toolbar-row">
         <span>
-          국민연금·증권사 캡처 이미지 자동입력 (PNG/JPEG/WebP, 최대 5MB · 서버 메모리 추출 후 즉시 폐기)
+          국민연금·증권사 캡처 이미지 자동입력 (Pro/BYOK 전용 · PNG/JPEG/WebP, 최대 5MB · 서버 메모리 추출 후 즉시 폐기)
         </span>
         <input
           ref={ocrFileInputRef}
@@ -777,7 +818,7 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
           title={
             ocrCanRun
               ? '캡처 이미지를 업로드해 후보 수치를 미리 확인합니다'
-              : '온보딩 세션 시작 후 또는 Pro/BYOK 연결 시 OCR 자동입력을 사용할 수 있습니다'
+              : 'Pro 토큰 또는 BYOK API 키 연결 시 OCR 자동입력을 사용할 수 있습니다 (프록시 연결 필요)'
           }
         >
           {isOcrLoading ? '이미지 분석 중...' : '📷 캡처 이미지 OCR'}

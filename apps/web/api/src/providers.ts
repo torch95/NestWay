@@ -1,6 +1,7 @@
 import {
   type AgentToolName,
   type GuardrailCheckResult,
+  type InterviewStatus,
   type JsonSchema,
   type ToolDefinition,
   type ToolResult,
@@ -20,8 +21,19 @@ export interface SimpleChatTurn {
   content: string;
 }
 
+export interface ToolEventResultSummary {
+  ok: boolean;
+  appliedPresetId?: string;
+  triggeredTier2Branches?: string[];
+}
+
+export interface ToolEventMeta {
+  args?: Record<string, unknown>;
+  result?: ToolEventResultSummary;
+}
+
 export interface LlmStreamCallbacks {
-  onTool?: (name: AgentToolName, ok: boolean) => void;
+  onTool?: (name: AgentToolName, ok: boolean, meta?: ToolEventMeta) => void;
   onPatch?: (nextInputs: SimulationInputs, changedFields: string[], warnings: string[]) => void;
   onDelta?: (text: string) => void;
 }
@@ -31,6 +43,7 @@ export interface LlmTurnInput {
   history: readonly SimpleChatTurn[];
   userMessage: string;
   currentInputs: SimulationInputs;
+  interviewStatus?: InterviewStatus;
   timeoutMs: number;
   signal?: AbortSignal;
   callbacks?: LlmStreamCallbacks;
@@ -179,7 +192,12 @@ async function fetchJsonChecked(
       }
       throw new Error(`UPSTREAM_${res.status}: ${detail}`);
     }
-    const parsed: unknown = JSON.parse(rawText);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new Error('AI 응답이 유효한 JSON 형식이 아닙니다.');
+    }
     if (!isPlainRecord(parsed)) {
       throw new Error('AI 응답 JSON 형식이 올바르지 않습니다.');
     }
@@ -195,6 +213,31 @@ async function fetchJsonChecked(
   }
 }
 
+function buildSafeToolArgs(rawArgs: unknown): Record<string, unknown> | undefined {
+  if (!isPlainRecord(rawArgs)) return undefined;
+  const safe: Record<string, unknown> = { ...rawArgs };
+  delete safe.currentInputs;
+  delete safe.baselineInputs;
+  delete safe.inputs;
+  return Object.keys(safe).length > 0 ? safe : undefined;
+}
+
+function buildSafeToolResult(result: ToolResult): ToolEventResultSummary {
+  if (!result.ok || !isPlainRecord(result.data)) {
+    return { ok: result.ok };
+  }
+  const summary: ToolEventResultSummary = { ok: true };
+  if (typeof result.data.appliedPresetId === 'string') {
+    summary.appliedPresetId = result.data.appliedPresetId;
+  }
+  if (Array.isArray(result.data.triggeredTier2Branches)) {
+    summary.triggeredTier2Branches = result.data.triggeredTier2Branches.filter(
+      (b): b is string => typeof b === 'string'
+    );
+  }
+  return summary;
+}
+
 function executeAndTrack(
   name: string,
   rawArgs: unknown,
@@ -206,7 +249,10 @@ function executeAndTrack(
   const result = executeTool(name, injected);
   const toolName = name as AgentToolName;
   toolCalls.push({ name: toolName, ok: result.ok });
-  callbacks?.onTool?.(toolName, result.ok);
+  callbacks?.onTool?.(toolName, result.ok, {
+    args: buildSafeToolArgs(rawArgs),
+    result: buildSafeToolResult(result),
+  });
   if (result.ok && name === 'patch_profile' && isPlainRecord(result.data)) {
     const nextInputs = result.data.inputs as SimulationInputs | undefined;
     const changedFields = Array.isArray(result.data.changedFields)
@@ -235,7 +281,7 @@ export function createDefaultLlmAdapter(fetchImpl: typeof fetch = fetch): LlmPro
     async runTurn(input: LlmTurnInput): Promise<LlmTurnOutput> {
       const { route } = input;
       const tools: readonly ToolDefinition[] = listToolDefinitions();
-      const systemPrompt = buildSystemPrompt();
+      const systemPrompt = buildSystemPrompt(input.interviewStatus);
       const currentInputsRef = { value: input.currentInputs };
       const toolCalls: Array<{ name: AgentToolName; ok: boolean }> = [];
       let replyText = '';
@@ -296,7 +342,7 @@ export function createDefaultLlmAdapter(fetchImpl: typeof fetch = fetch): LlmPro
             finished = true;
             break;
           }
-          if (content) contents.push(content);
+          if (content) contents.push({ role: 'model', ...content });
           const responseParts = fnCalls.map((part) => {
             const fc = part.functionCall as Record<string, unknown>;
             const name = typeof fc.name === 'string' ? fc.name : '';
@@ -430,6 +476,9 @@ export function createDefaultLlmAdapter(fetchImpl: typeof fetch = fetch): LlmPro
           const toolUses = blocks.filter(
             (b): b is Record<string, unknown> => isPlainRecord(b) && b.type === 'tool_use'
           );
+          if (data.stop_reason === 'tool_use' && toolUses.length === 0) {
+            throw new Error('Anthropic 응답이 tool_use를 반환했으나 tool_use 블록이 없습니다.');
+          }
           if (data.stop_reason !== 'tool_use' && toolUses.length === 0) {
             replyText = blocks
               .filter(
@@ -505,15 +554,62 @@ const OCR_SYSTEM_PROMPT = [
   '- corporate: executiveCount, executiveSalaryMonthly, annualFixedMaintenanceFee',
 ].join('\n');
 
+function extractBalancedJsonObject(text: string): string | null {
+  const start = text.indexOf('{');
+  if (start === -1) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(start, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+function tryParseJsonRecord(candidate: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(candidate);
+    return isPlainRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function extractJsonObjectFromText(text: string): Record<string, unknown> {
   const trimmed = text.trim();
   const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
-  const parsed: unknown = JSON.parse(candidate);
-  if (!isPlainRecord(parsed)) {
-    throw new Error('OCR 응답이 JSON 객체가 아닙니다.');
+  if (fenceMatch) {
+    const fromFence = tryParseJsonRecord(fenceMatch[1].trim());
+    if (fromFence) return fromFence;
   }
-  return parsed;
+  const direct = tryParseJsonRecord(trimmed);
+  if (direct) return direct;
+  const balanced = extractBalancedJsonObject(trimmed);
+  if (balanced) {
+    const fromBalanced = tryParseJsonRecord(balanced);
+    if (fromBalanced) return fromBalanced;
+  }
+  throw new Error('OCR 응답이 유효한 JSON 객체 형식이 아닙니다.');
 }
 
 export function createDefaultOcrAdapter(fetchImpl: typeof fetch = fetch): OcrProviderAdapter {

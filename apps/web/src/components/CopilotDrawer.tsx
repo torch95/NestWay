@@ -227,6 +227,7 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
           history,
           userMessage: text,
           currentInputs: inputs,
+          interviewStatus: getInterviewStatus(runningState),
           proToken,
           signal: controller.signal,
           onPatchApplied: (nextInputs) => {

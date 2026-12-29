@@ -52,15 +52,19 @@ function parseBool(raw: string | undefined): boolean {
   return v === '1' || v === 'true' || v === 'yes';
 }
 
+const STRICT_INT_PATTERN = /^\d+$/;
+
 function parseBoundedInt(
   raw: string | undefined,
   fallback: number,
   min: number,
   max: number
 ): number {
-  if (raw === undefined || raw.trim() === '') return fallback;
-  const n = Number(raw.trim());
-  if (!Number.isInteger(n) || !Number.isFinite(n)) return fallback;
+  if (raw === undefined) return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed || !STRICT_INT_PATTERN.test(trimmed)) return fallback;
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n)) return fallback;
   return Math.max(min, Math.min(max, n));
 }
 
@@ -86,7 +90,7 @@ function parseOrigins(raw: string | undefined, nodeEnv: string): string[] {
 export function loadApiConfig(
   env: Record<string, string | undefined> = process.env
 ): ApiConfig {
-  const nodeEnv = (env.NODE_ENV ?? 'development').trim() || 'development';
+  const nodeEnv = (env.NODE_ENV ?? 'development').trim().toLowerCase() || 'development';
   const isProd = nodeEnv === 'production';
 
   const rawSessionSecret = (env.AI_SESSION_SECRET ?? '').trim();

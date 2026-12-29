@@ -40,7 +40,7 @@ declare module 'node:assert/strict' {
     export function match(str: string, regexp: RegExp, message?: string): void;
     export function rejects(
       fn: () => Promise<unknown>,
-      validate?: (err: Error) => boolean,
+      validate?: ((err: Error) => boolean) | RegExp,
       message?: string
     ): Promise<void>;
   }
@@ -94,7 +94,8 @@ declare module 'node:http' {
     socket: { remoteAddress?: string };
     destroyed?: boolean;
     on(event: 'data', listener: (chunk: BufferInstance) => void): this;
-    on(event: 'end' | 'close', listener: () => void): this;
+    once(event: 'data', listener: (chunk: BufferInstance) => void): this;
+    on(event: 'end' | 'close' | 'aborted', listener: () => void): this;
     on(event: 'error', listener: (err: Error) => void): this;
     resume(): this;
     destroy(err?: Error): this;
@@ -103,6 +104,7 @@ declare module 'node:http' {
     on(event: 'error', listener: (err: Error) => void): this;
     write(chunk: string | Uint8Array): boolean;
     end(): this;
+    destroy(err?: Error): this;
   }
   export interface ServerResponse {
     statusCode: number;
@@ -116,6 +118,8 @@ declare module 'node:http' {
     flushHeaders(): void;
     write(chunk: string | Uint8Array): boolean;
     end(chunk?: string | Uint8Array): this;
+    on(event: 'close', listener: () => void): this;
+    on(event: 'error', listener: (err: Error) => void): this;
   }
   export interface Server {
     listen(port: number, host?: string, cb?: () => void): this;

@@ -1,6 +1,6 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http';
-import { findForbiddenKey } from '@nestway/agent';
+import { MAX_JSON_DEPTH, exceedsJsonDepth, findForbiddenKey } from '@nestway/agent';
 import type { LlmProvider } from './config';
 
 export const SESSION_HEADER = 'x-nestway-session';
@@ -22,6 +22,9 @@ export const MODEL_NAME_MAX_LENGTH = 100;
 export const MODEL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 // eslint-disable-next-line no-control-regex
 export const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
+const NON_PRINTABLE_ASCII_PATTERN = /[^\x21-\x7e]/;
+const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
+const SIG_BASE64URL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const SESSION_MAX_ENTRIES = 10_000;
@@ -137,11 +140,11 @@ export function parseByokHeaders(
   if (!rawKey && !rawProvider && !rawModel) {
     return { present: false };
   }
-  if (!rawKey || CONTROL_CHAR_PATTERN.test(rawKey)) {
+  if (!rawKey || CONTROL_CHAR_PATTERN.test(rawKey) || NON_PRINTABLE_ASCII_PATTERN.test(rawKey)) {
     return {
       present: true,
       ok: false,
-      message: '유효하지 않은 BYOK API 키 헤더입니다. (빈 값 또는 제어문자 불가)',
+      message: '유효하지 않은 BYOK API 키 헤더입니다. (빈 값, 공백, 제어문자, 비ASCII 불가)',
     };
   }
   if (!isValidProvider(rawProvider)) {
@@ -180,7 +183,14 @@ function verifySignedToken(secret: string, token: string): unknown | null {
   const parts = token.split('.');
   if (parts.length !== 3 || parts[0] !== 'v1') return null;
   const [, payloadB64, sigB64] = parts;
-  if (!payloadB64 || !sigB64) return null;
+  if (
+    !payloadB64 ||
+    !sigB64 ||
+    !BASE64URL_PATTERN.test(payloadB64) ||
+    !SIG_BASE64URL_PATTERN.test(sigB64)
+  ) {
+    return null;
+  }
 
   const expectedSig = createHmac('sha256', secret).update(`v1.${payloadB64}`).digest();
   let actualSig: ReturnType<typeof Buffer.from>;
@@ -190,6 +200,7 @@ function verifySignedToken(secret: string, token: string): unknown | null {
     return null;
   }
   if (actualSig.length !== expectedSig.length) return null;
+  if (actualSig.toString('base64url') !== sigB64) return null;
   if (!timingSafeEqual(actualSig, expectedSig)) return null;
 
   try {
@@ -271,13 +282,14 @@ export function createSessionStore(options: {
   const maxEntries = options.maxEntries ?? SESSION_MAX_ENTRIES;
   const store = new Map<string, SessionRecord>();
 
-  const prune = (nowMs: number) => {
+  const prune = (nowMs: number, reserve = 0) => {
     for (const [sid, rec] of store.entries()) {
       if (rec.expiresAtMs <= nowMs) {
         store.delete(sid);
       }
     }
-    while (store.size > maxEntries) {
+    const targetSize = Math.max(0, maxEntries - reserve);
+    while (store.size > targetSize) {
       const oldestKey = store.keys().next().value;
       if (oldestKey === undefined) break;
       store.delete(oldestKey);
@@ -293,7 +305,7 @@ export function createSessionStore(options: {
         throw new Error('AI_SESSION_SECRET is not configured');
       }
       const nowMs = nowFn();
-      prune(nowMs);
+      prune(nowMs, 1);
       const sid = randomUUID();
       const iat = Math.floor(nowMs / 1000);
       const exp = Math.floor((nowMs + ttlMs) / 1000);
@@ -325,11 +337,14 @@ export function createSessionStore(options: {
       if (!payload) return null;
       const nowMs = nowFn();
       const entry = store.get(payload.sid);
-      const turnsUsed = entry && entry.expiresAtMs > nowMs ? entry.turnsUsed : 0;
-      const remainingTurns = Math.max(0, options.maxTurns - turnsUsed);
+      if (!entry || entry.expiresAtMs <= nowMs) {
+        if (entry) store.delete(payload.sid);
+        return null;
+      }
+      const remainingTurns = Math.max(0, options.maxTurns - entry.turnsUsed);
       return {
         valid: true,
-        turnsUsed,
+        turnsUsed: entry.turnsUsed,
         remainingTurns,
         maxTurns: options.maxTurns,
       };
@@ -409,8 +424,8 @@ export async function verifyTurnstileToken(params: {
           message: 'Turnstile 인증 서버 응답 오류가 발생했습니다.',
         };
       }
-      const data = (await res.json()) as { success?: boolean };
-      if (!data?.success) {
+      const data = (await res.json()) as { success?: unknown };
+      if (data?.success !== true) {
         return {
           ok: false,
           status: 403,
@@ -430,7 +445,8 @@ export async function verifyTurnstileToken(params: {
       clearTimeout(timer);
     }
   }
-  if (params.nodeEnv !== 'production' && params.allowDevNoTurnstile) {
+  const normalizedEnv = params.nodeEnv.trim().toLowerCase();
+  if (normalizedEnv !== 'production' && params.allowDevNoTurnstile) {
     return { ok: true };
   }
   return {
@@ -495,21 +511,41 @@ export function createRateLimiter(options: {
   const maxKeys = options.maxKeys ?? RATE_LIMIT_MAX_KEYS;
   const hits = new Map<string, number[]>();
 
+  const pruneExpired = (cutoff: number) => {
+    for (const [k, timestamps] of hits.entries()) {
+      const recent = timestamps.filter((t) => t > cutoff);
+      if (recent.length === 0) {
+        hits.delete(k);
+      } else if (recent.length !== timestamps.length) {
+        hits.set(k, recent);
+      }
+    }
+  };
+
+  const setRefreshed = (key: string, value: number[]) => {
+    if (hits.has(key)) hits.delete(key);
+    hits.set(key, value);
+  };
+
   return {
     check(key: string): boolean {
       const now = nowFn();
       const cutoff = now - windowMs;
-      const existing = hits.get(key) ?? [];
-      const recent = existing.filter((t) => t > cutoff);
+      const existing = hits.get(key);
+      const recent = existing ? existing.filter((t) => t > cutoff) : [];
       if (recent.length >= options.maxPerMinute) {
-        hits.set(key, recent);
+        setRefreshed(key, recent);
         return false;
       }
       recent.push(now);
-      hits.set(key, recent);
+      setRefreshed(key, recent);
       if (hits.size > maxKeys) {
-        const oldest = hits.keys().next().value;
-        if (oldest !== undefined) hits.delete(oldest);
+        pruneExpired(cutoff);
+        while (hits.size > maxKeys) {
+          const oldest = hits.keys().next().value;
+          if (oldest === undefined) break;
+          hits.delete(oldest);
+        }
       }
       return true;
     },
@@ -546,6 +582,12 @@ export async function readBodyLimited(
     const chunks: Uint8Array[] = [];
     let total = 0;
     let settled = false;
+    let ended = false;
+
+    const clearChunks = () => {
+      for (const c of chunks) c.fill(0);
+      chunks.length = 0;
+    };
 
     const finish = (result: BodyReadResult) => {
       if (settled) return;
@@ -558,10 +600,7 @@ export async function readBodyLimited(
       total += chunk.length;
       if (total > maxBytes) {
         // Zero any buffered chunks immediately if oversized.
-        for (const c of chunks) {
-          c.fill(0);
-        }
-        chunks.length = 0;
+        clearChunks();
         req.resume();
         finish({
           ok: false,
@@ -576,12 +615,33 @@ export async function readBodyLimited(
 
     req.on('end', () => {
       if (settled) return;
+      ended = true;
       finish({ ok: true, buffer: Buffer.concat(chunks, total) });
     });
 
+    req.on('aborted', () => {
+      clearChunks();
+      finish({
+        ok: false,
+        status: 400,
+        code: 'BODY_ABORTED',
+        message: '요청 본문 전송이 중단되었습니다.',
+      });
+    });
+
+    req.on('close', () => {
+      if (ended || settled) return;
+      clearChunks();
+      finish({
+        ok: false,
+        status: 400,
+        code: 'BODY_ABORTED',
+        message: '요청 본문 전송이 완료되기 전에 연결이 종료되었습니다.',
+      });
+    });
+
     req.on('error', () => {
-      for (const c of chunks) c.fill(0);
-      chunks.length = 0;
+      clearChunks();
       finish({
         ok: false,
         status: 400,
@@ -622,6 +682,14 @@ export function parseJsonSafe(buf: BufferInstance): JsonParseResult {
       status: 400,
       code: 'INVALID_JSON_OBJECT',
       message: 'JSON 객체 형식이 필요합니다.',
+    };
+  }
+  if (exceedsJsonDepth(parsed, MAX_JSON_DEPTH)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'JSON_TOO_DEEP',
+      message: `JSON 중첩 깊이가 허용 한도(${MAX_JSON_DEPTH}단계)를 초과했습니다.`,
     };
   }
   const forbidden = findForbiddenKey(parsed);

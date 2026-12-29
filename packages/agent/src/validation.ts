@@ -201,9 +201,46 @@ export function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+export const MAX_JSON_DEPTH = 32;
+
 /**
- * Recursively detects prototype-pollution keys (__proto__, constructor, prototype)
+ * Iteratively checks whether a JSON-like value exceeds maxDepth nesting levels
+ * without risking call-stack overflow on deeply nested adversarial payloads.
+ */
+export function exceedsJsonDepth(value: unknown, maxDepth = MAX_JSON_DEPTH): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const seen = new WeakSet<object>();
+  const stack: Array<{ value: unknown; depth: number }> = [{ value, depth: 0 }];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (typeof cur.value !== 'object' || cur.value === null) continue;
+    if (cur.depth > maxDepth) return true;
+    if (seen.has(cur.value)) continue;
+    seen.add(cur.value);
+    if (Array.isArray(cur.value)) {
+      for (let i = cur.value.length - 1; i >= 0; i--) {
+        const item = cur.value[i];
+        if (typeof item === 'object' && item !== null) {
+          stack.push({ value: item, depth: cur.depth + 1 });
+        }
+      }
+    } else if (isPlainObject(cur.value)) {
+      const keys = Object.getOwnPropertyNames(cur.value);
+      for (let i = keys.length - 1; i >= 0; i--) {
+        const next = cur.value[keys[i]];
+        if (typeof next === 'object' && next !== null) {
+          stack.push({ value: next, depth: cur.depth + 1 });
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Iteratively detects prototype-pollution keys (__proto__, constructor, prototype)
  * including own enumerable properties created by JSON.parse.
+ * Guarded by MAX_JSON_DEPTH to avoid stack overflow or runaway traversal.
  */
 export function findForbiddenKey(
   value: unknown,
@@ -213,24 +250,38 @@ export function findForbiddenKey(
   if (typeof value !== 'object' || value === null) {
     return null;
   }
-  if (seen.has(value)) {
-    return null;
-  }
-  seen.add(value);
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      const hit = findForbiddenKey(value[i], `${path}[${i}]`, seen);
-      if (hit) return hit;
-    }
-    return null;
-  }
-  if (isPlainObject(value)) {
-    for (const key of Object.getOwnPropertyNames(value)) {
-      if (FORBIDDEN_KEYS.has(key)) {
-        return `${path}.${key}`;
+  const stack: Array<{ value: unknown; path: string; depth: number }> = [
+    { value, path, depth: 0 },
+  ];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (typeof cur.value !== 'object' || cur.value === null) continue;
+    if (cur.depth > MAX_JSON_DEPTH) continue;
+    if (seen.has(cur.value)) continue;
+    seen.add(cur.value);
+    if (Array.isArray(cur.value)) {
+      for (let i = cur.value.length - 1; i >= 0; i--) {
+        const item = cur.value[i];
+        if (typeof item === 'object' && item !== null) {
+          stack.push({ value: item, path: `${cur.path}[${i}]`, depth: cur.depth + 1 });
+        }
       }
-      const hit = findForbiddenKey(value[key], `${path}.${key}`, seen);
-      if (hit) return hit;
+      continue;
+    }
+    if (isPlainObject(cur.value)) {
+      const keys = Object.getOwnPropertyNames(cur.value);
+      for (let i = 0; i < keys.length; i++) {
+        if (FORBIDDEN_KEYS.has(keys[i])) {
+          return `${cur.path}.${keys[i]}`;
+        }
+      }
+      for (let i = keys.length - 1; i >= 0; i--) {
+        const key = keys[i];
+        const next = cur.value[key];
+        if (typeof next === 'object' && next !== null) {
+          stack.push({ value: next, path: `${cur.path}.${key}`, depth: cur.depth + 1 });
+        }
+      }
     }
   }
   return null;

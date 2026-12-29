@@ -8,15 +8,25 @@ import {
 } from '../packages/agent/src/index';
 import { DEFAULT_SIMULATION_INPUTS } from '../packages/engine/src/index';
 import { createApiServer } from '../apps/web/api/src/app';
+import { loadApiConfig } from '../apps/web/api/src/config';
 import {
+  createDefaultLlmAdapter,
+  createDefaultOcrAdapter,
+} from '../apps/web/api/src/providers';
+import {
+  createRateLimiter,
   createSessionStore,
+  parseByokHeaders,
   scrubSecret,
   signProToken,
+  verifyTurnstileToken,
 } from '../apps/web/api/src/security';
 import {
   consumeSseStream,
   createSseParser,
+  extractOcrCandidatePatch,
   runByokChatTurn,
+  runProxyChatTurn,
   scrubApiKey,
 } from '../apps/web/src/lib/aiClient';
 
@@ -540,9 +550,11 @@ async function main() {
         },
       },
       async (port, handle) => {
-        const session = handle.sessionStore.mint().token;
+        const freeSession = handle.sessionStore.mint().token;
+        const proToken = signProToken(TEST_PRO_SECRET, { sub: 'ocr-pro-user', ttlMs: 60_000 });
+        const byokKey = 'sk-ocr-byok-pass-12345';
 
-        // Unauthenticated -> 402
+        // Unauthenticated -> 402 PRO_OR_BYOK_REQUIRED
         const unauth = await rawRequest(
           port,
           'POST',
@@ -551,13 +563,25 @@ async function main() {
           VALID_PNG
         );
         assert.equal(unauth.status, 402);
+        assert.equal(JSON.parse(unauth.text).code, 'PRO_OR_BYOK_REQUIRED');
+
+        // Free onboarding session -> 402 PRO_OR_BYOK_REQUIRED (cost-control policy)
+        const freeOcr = await rawRequest(
+          port,
+          'POST',
+          '/api/ocr/extract',
+          { 'Content-Type': 'image/png', 'X-NestWay-Session': freeSession },
+          VALID_PNG
+        );
+        assert.equal(freeOcr.status, 402);
+        assert.equal(JSON.parse(freeOcr.text).code, 'PRO_OR_BYOK_REQUIRED');
 
         // Spoofed Content-Type: image/png with non-PNG bytes -> 415
         const spoofed = await rawRequest(
           port,
           'POST',
           '/api/ocr/extract',
-          { 'Content-Type': 'image/png', 'X-NestWay-Session': session },
+          { 'Content-Type': 'image/png', 'X-NestWay-Pro-Token': proToken },
           Buffer.from('not-a-real-png-file-at-all')
         );
         assert.equal(spoofed.status, 415);
@@ -568,12 +592,12 @@ async function main() {
           port,
           'POST',
           '/api/ocr/extract',
-          { 'Content-Type': 'image/png', 'X-NestWay-Session': session },
+          { 'Content-Type': 'image/png', 'X-NestWay-Pro-Token': proToken },
           big
         );
         assert.equal(tooBig.status, 413);
 
-        // PNG, JPEG, WebP magic-byte pass + sanitization + buffer zeroed!
+        // PNG, JPEG, WebP magic-byte pass + sanitization + buffer zeroed (Pro token)!
         for (const [mime, buf] of [
           ['image/png', VALID_PNG],
           ['image/jpeg', VALID_JPEG],
@@ -583,7 +607,7 @@ async function main() {
             port,
             'POST',
             '/api/ocr/extract',
-            { 'Content-Type': mime, 'X-NestWay-Session': session },
+            { 'Content-Type': mime, 'X-NestWay-Pro-Token': proToken },
             buf
           );
           assert.equal(ok.status, 200);
@@ -598,13 +622,29 @@ async function main() {
           assert(lastBuf.every((b) => b === 0), 'imageBuffer must be zero-filled in finally');
         }
 
+        // BYOK pass-through OCR -> 200
+        const byokOk = await rawRequest(
+          port,
+          'POST',
+          '/api/ocr/extract',
+          {
+            'Content-Type': 'image/png',
+            'X-NestWay-BYOK-Provider': 'gemini',
+            'X-NestWay-BYOK-Key': byokKey,
+          },
+          VALID_PNG
+        );
+        assert.equal(byokOk.status, 200);
+        assert(!byokOk.text.includes(byokKey));
+        assert(observedBuffers[observedBuffers.length - 1].every((b) => b === 0));
+
         // Adapter error still zeros imageBuffer AND scrubs server key!
         shouldThrow = true;
         const errRes = await rawRequest(
           port,
           'POST',
           '/api/ocr/extract',
-          { 'Content-Type': 'image/png', 'X-NestWay-Session': session },
+          { 'Content-Type': 'image/png', 'X-NestWay-Pro-Token': proToken },
           VALID_PNG
         );
         assert.equal(errRes.status, 502);
@@ -626,7 +666,7 @@ async function main() {
           allowDevNoTurnstile: true,
         },
       },
-      async (port, handle) => {
+      async (port) => {
         const res = await rawRequest(
           port,
           'POST',
@@ -637,12 +677,12 @@ async function main() {
         assert.equal(res.status, 503);
         assert.equal(JSON.parse(res.text).code, 'PROVIDER_NOT_CONFIGURED');
 
-        const sess = handle.sessionStore.mint().token;
+        const proToken = signProToken(TEST_PRO_SECRET, { sub: 'ocr-503-user', ttlMs: 60_000 });
         const ocrRes = await rawRequest(
           port,
           'POST',
           '/api/ocr/extract',
-          { 'Content-Type': 'image/png', 'X-NestWay-Session': sess },
+          { 'Content-Type': 'image/png', 'X-NestWay-Pro-Token': proToken },
           VALID_PNG
         );
         assert.equal(ocrRes.status, 503);
@@ -810,6 +850,514 @@ async function main() {
     assert.deepEqual(events[0].data, { changedFields: ['asset.totalInvestment'] });
     assert.deepEqual(events[1].data, { text: '안녕' });
     assert.deepEqual(events[2].data, { message: 'boom' });
+  });
+
+  await test('R2 regression: fake X-NestWay-Session cannot bypass IP rate limit & rateLimiter prunes expired', async () => {
+    await withServer(
+      {
+        config: {
+          sessionSecret: TEST_SESSION_SECRET,
+          proTokenSecret: TEST_PRO_SECRET,
+          apiKeys: { gemini: TEST_GEMINI_KEY, openai: '', anthropic: '' },
+          rateLimitMaxPerMin: 2,
+        },
+      },
+      async (port) => {
+        const statuses: number[] = [];
+        for (let i = 0; i < 4; i++) {
+          const r = await rawRequest(
+            port,
+            'POST',
+            '/api/ai/copilot',
+            {
+              'Content-Type': 'application/json',
+              'X-NestWay-Session': `fake-bypass-header-${i}`,
+            },
+            JSON.stringify({ userMessage: 'hi' })
+          );
+          statuses.push(r.status);
+        }
+        assert.deepEqual(statuses, [402, 402, 429, 429]);
+      }
+    );
+
+    let now = 1_000_000;
+    const limiter = createRateLimiter({
+      maxPerMinute: 2,
+      windowMs: 1000,
+      maxKeys: 2,
+      nowFn: () => now,
+    });
+    assert.equal(limiter.check('stale'), true);
+    now += 1500; // 'stale' is now expired
+    assert.equal(limiter.check('victim'), true);
+    assert.equal(limiter.check('victim'), true);
+    assert.equal(limiter.check('victim'), false);
+    // Adding a new key must prune expired 'stale' before evicting active 'victim'
+    assert.equal(limiter.check('other'), true);
+    assert.equal(limiter.check('victim'), false);
+  });
+
+  await test('R2 regression: sessionStore.peek() returns null for evicted/foreign/expired sid and mint() respects maxEntries', () => {
+    let now = 1_000_000;
+    const s1 = createSessionStore({
+      secret: TEST_SESSION_SECRET,
+      maxTurns: 2,
+      ttlMs: 10_000,
+      maxEntries: 2,
+      nowFn: () => now,
+    });
+    const s2 = createSessionStore({
+      secret: TEST_SESSION_SECRET,
+      maxTurns: 2,
+      ttlMs: 10_000,
+      nowFn: () => now,
+    });
+    const t1 = s1.mint();
+    assert(s1.peek(t1.token) !== null);
+    // Foreign store sharing secret must return null from peek()
+    assert.equal(s2.peek(t1.token), null);
+
+    // Evict t1 by minting 2 more with maxEntries: 2
+    const t2 = s1.mint();
+    const t3 = s1.mint();
+    assert.equal(s1.peek(t1.token), null);
+    assert(s1.peek(t2.token) !== null);
+    assert(s1.peek(t3.token) !== null);
+
+    // Expire t2 & t3
+    now += 11_000;
+    assert.equal(s1.peek(t2.token), null);
+    assert.equal(s1.peek(t3.token), null);
+  });
+
+  await test('R2 regression: mid-SSE client disconnect triggers abortController.abort() on Node v22', async () => {
+    let aborted = false;
+    let startedResolve!: () => void;
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve;
+    });
+    await withServer(
+      {
+        config: {
+          sessionSecret: TEST_SESSION_SECRET,
+          proTokenSecret: TEST_PRO_SECRET,
+          apiKeys: { gemini: TEST_GEMINI_KEY, openai: '', anthropic: '' },
+          allowDevNoTurnstile: true,
+        },
+        llmAdapter: {
+          async runTurn(input) {
+            input.signal?.addEventListener(
+              'abort',
+              () => {
+                aborted = true;
+              },
+              { once: true }
+            );
+            startedResolve();
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, 250);
+              input.signal?.addEventListener(
+                'abort',
+                () => {
+                  clearTimeout(timer);
+                  resolve();
+                },
+                { once: true }
+              );
+            });
+            return {
+              replyText: 'late',
+              toolCalls: [],
+              guardrail: { safe: true, warnings: [], requiredDisclaimer: 'd', detectedPiiTypes: [] },
+              latestInputs: input.currentInputs,
+              roundsUsed: 1,
+            };
+          },
+        },
+      },
+      async (port) => {
+        await new Promise<void>((resolve) => {
+          const req = http.request(
+            {
+              hostname: '127.0.0.1',
+              port,
+              method: 'POST',
+              path: '/api/ai/onboarding',
+              headers: { 'Content-Type': 'application/json' },
+            },
+            (res) => {
+              res.once('data', () => {
+                void started.then(() => {
+                  req.destroy();
+                  setTimeout(resolve, 60);
+                });
+              });
+            }
+          );
+          req.on('error', () => {
+            // expected after req.destroy()
+          });
+          req.write(JSON.stringify({ userMessage: 'abort me' }));
+          req.end();
+        });
+        assert.equal(aborted, true, 'Upstream abort signal must fire on client disconnect');
+      }
+    );
+  });
+
+  await test('R2 regression: Content-Type text/plain rejected 415, non-canonical base64url rejected 401, 5000-depth JSON returns 400', async () => {
+    await withServer(
+      {
+        config: {
+          sessionSecret: TEST_SESSION_SECRET,
+          proTokenSecret: TEST_PRO_SECRET,
+          apiKeys: { gemini: TEST_GEMINI_KEY, openai: '', anthropic: '' },
+          allowDevNoTurnstile: true,
+        },
+        llmAdapter: {
+          async runTurn(input) {
+            return {
+              replyText: 'ok',
+              toolCalls: [],
+              guardrail: { safe: true, warnings: [], requiredDisclaimer: 'd', detectedPiiTypes: [] },
+              latestInputs: input.currentInputs,
+              roundsUsed: 1,
+            };
+          },
+        },
+      },
+      async (port, handle) => {
+        const plainOnb = await rawRequest(
+          port,
+          'POST',
+          '/api/ai/onboarding',
+          { 'Content-Type': 'text/plain', Origin: 'https://evil.example' },
+          JSON.stringify({ userMessage: 'hi' })
+        );
+        assert.equal(plainOnb.status, 415);
+        assert.equal(JSON.parse(plainOnb.text).code, 'UNSUPPORTED_MEDIA_TYPE');
+
+        const proToken = signProToken(TEST_PRO_SECRET, { sub: 'ct-check', ttlMs: 60_000 });
+        const plainCop = await rawRequest(
+          port,
+          'POST',
+          '/api/ai/copilot',
+          { 'Content-Type': 'text/plain', 'X-NestWay-Pro-Token': proToken },
+          JSON.stringify({ userMessage: 'hi' })
+        );
+        assert.equal(plainCop.status, 415);
+
+        // Non-canonical base64url signatures
+        const valid = handle.sessionStore.mint().token;
+        const [ver, payloadB64, sigB64] = valid.split('.');
+        const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+        const lastChar = sigB64[sigB64.length - 1];
+        const flippedLast = alpha[(alpha.indexOf(lastChar) ^ 1) % alpha.length];
+        const nonCanonicalSigs = [
+          `${ver}.${payloadB64}.${sigB64}!`,
+          `${ver}.${payloadB64}.${sigB64}==`,
+          `${ver}.${payloadB64}.${sigB64.slice(0, -1)}${flippedLast}`,
+        ];
+        for (const badToken of nonCanonicalSigs) {
+          const r = await rawRequest(
+            port,
+            'POST',
+            '/api/ai/onboarding',
+            { 'Content-Type': 'application/json', 'X-NestWay-Session': badToken },
+            JSON.stringify({ userMessage: 'hi' })
+          );
+          assert.equal(r.status, 401, `Non-canonical token should fail 401: ${badToken}`);
+        }
+
+        // 5,000-level deeply nested JSON -> 400 (never 500 stack overflow)
+        const deepJson = `${'{"a":'.repeat(5000)}1${'}'.repeat(5000)}`;
+        const deepRes = await rawRequest(
+          port,
+          'POST',
+          '/api/ai/onboarding',
+          { 'Content-Type': 'application/json' },
+          deepJson
+        );
+        assert.equal(deepRes.status, 400);
+        const deepBody = JSON.parse(deepRes.text);
+        assert(
+          deepBody.code === 'JSON_TOO_DEEP' || deepBody.code === 'INVALID_JSON',
+          `Unexpected code: ${deepBody.code}`
+        );
+      }
+    );
+  });
+
+  await test('R2 regression: NODE_ENV=PRODUCTION fail-closed, strict Turnstile success===true, ASCII BYOK check & health turnstileRequired', async () => {
+    const prodCfg = loadApiConfig({
+      NODE_ENV: 'PRODUCTION',
+      ALLOW_DEV_NO_TURNSTILE: 'true',
+      ONBOARDING_MAX_TURNS: '15abc',
+    });
+    assert.equal(prodCfg.nodeEnv, 'production');
+    assert.equal(prodCfg.sessionSecret, '');
+    assert.equal(prodCfg.proTokenSecret, '');
+    assert.equal(prodCfg.allowDevNoTurnstile, false);
+    assert.equal(prodCfg.onboardingMaxTurns, 15);
+
+    const nonAsciiByok = parseByokHeaders({
+      'x-nestway-byok-provider': 'openai',
+      'x-nestway-byok-key': 'sk-한글-secret',
+    });
+    assert.equal(nonAsciiByok.present && nonAsciiByok.ok, false);
+
+    // Health reports turnstileRequired: true in production even when secret is empty
+    await withServer(
+      {
+        config: {
+          nodeEnv: 'production',
+          turnstileSecretKey: '',
+          allowDevNoTurnstile: false,
+          sessionSecret: TEST_SESSION_SECRET,
+          proTokenSecret: TEST_PRO_SECRET,
+          apiKeys: { gemini: TEST_GEMINI_KEY, openai: '', anthropic: '' },
+        },
+      },
+      async (port) => {
+        const res = await rawRequest(port, 'GET', '/api/ai/health');
+        assert.equal(res.status, 200);
+        const json = JSON.parse(res.text);
+        assert.equal(json.turnstileRequired, true);
+        assert.equal(json.devMode, false);
+      }
+    );
+
+    // Turnstile { success: "true" } and { success: 1 } must be rejected
+    const origFetch = globalThis.fetch;
+    try {
+      for (const fakeSuccess of ['true', 1]) {
+        globalThis.fetch = (async () =>
+          ({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            headers: new Headers(),
+            json: async () => ({ success: fakeSuccess }),
+          }) as Response) as typeof fetch;
+        const result = await verifyTurnstileToken({
+          token: 'some-token',
+          remoteIp: '127.0.0.1',
+          secretKey: 'turnstile-secret',
+          allowDevNoTurnstile: false,
+          nodeEnv: 'production',
+        });
+        assert.equal(result.ok, false);
+        if (!result.ok) {
+          assert.equal(result.status, 403);
+        }
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  await test('R2 regression: non-JSON HTTP 200 does not leak key prefix, Anthropic empty tool_use fails in 1 call & prose JSON OCR', async () => {
+    const straddleKey = 'sk-STRADDLE_SECRET_PREFIX_999';
+    const llmNonJson = createDefaultLlmAdapter((async () =>
+      ({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: new Headers(),
+        text: async () => `"${straddleKey}" not json`,
+      }) as Response) as typeof fetch);
+
+    await assert.rejects(
+      () =>
+        llmNonJson.runTurn({
+          route: { provider: 'openai', model: 'gpt-4.1-mini', apiKey: straddleKey, tier: 'fast', usingByok: true },
+          history: [],
+          userMessage: 'hi',
+          currentInputs: DEFAULT_SIMULATION_INPUTS,
+          timeoutMs: 5000,
+        }),
+      (err: Error) => {
+        assert(!err.message.includes('sk-STRADDLE'), `Leaked key prefix: ${err.message}`);
+        return true;
+      }
+    );
+
+    // Anthropic stop_reason === 'tool_use' with empty tool_use blocks fails in 1 call (not 6)
+    let calls = 0;
+    const llmEmptyToolUse = createDefaultLlmAdapter((async () => {
+      calls += 1;
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: new Headers(),
+        text: async () => JSON.stringify({ stop_reason: 'tool_use', content: [{ type: 'text', text: 'hmm' }] }),
+      } as Response;
+    }) as typeof fetch);
+
+    await assert.rejects(() =>
+      llmEmptyToolUse.runTurn({
+        route: { provider: 'anthropic', model: 'claude-haiku-4-5', apiKey: 'sk-ant-test', tier: 'fast', usingByok: true },
+        history: [],
+        userMessage: 'hi',
+        currentInputs: DEFAULT_SIMULATION_INPUTS,
+        timeoutMs: 5000,
+      })
+    );
+    assert.equal(calls, 1, `Expected 1 upstream call, got ${calls}`);
+
+    // Anthropic OCR extracts prose-wrapped JSON object
+    const ocrProse = createDefaultOcrAdapter((async () =>
+      ({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            content: [
+              {
+                type: 'text',
+                text: '분석 결과는 다음과 같습니다: {"patch":{"pension":{"expectedMonthlyPensionSelf":1500000}},"notes":["ok"]} 이상입니다.',
+              },
+            ],
+          }),
+      }) as Response) as typeof fetch);
+    const extracted = await ocrProse.extract({
+      route: { provider: 'anthropic', model: 'claude-haiku-4-5', apiKey: 'sk-ant-test', tier: 'fast', usingByok: true },
+      imageBuffer: Buffer.from(VALID_PNG),
+      mimeType: 'image/png',
+      timeoutMs: 5000,
+    });
+    assert.deepEqual(extracted.rawPatch, { pension: { expectedMonthlyPensionSelf: 1_500_000 } });
+  });
+
+  await test('R2 regression: OCR JSON base64 mode validates base64, data URL MIME match & strips/rejects FORBIDDEN_KEY', async () => {
+    const proToken = signProToken(TEST_PRO_SECRET, { sub: 'ocr-json-user', ttlMs: 60_000 });
+    await withServer(
+      {
+        config: {
+          sessionSecret: TEST_SESSION_SECRET,
+          proTokenSecret: TEST_PRO_SECRET,
+          apiKeys: { gemini: TEST_GEMINI_KEY, openai: '', anthropic: '' },
+        },
+        ocrAdapter: {
+          async extract() {
+            return {
+              rawPatch: JSON.parse(
+                '{"pension":{"expectedMonthlyPensionSelf":1230000},"__proto__":{"polluted":true}}'
+              ),
+            };
+          },
+        },
+      },
+      async (port) => {
+        // Valid JSON base64
+        const valid = await rawRequest(
+          port,
+          'POST',
+          '/api/ocr/extract',
+          { 'Content-Type': 'application/json', 'X-NestWay-Pro-Token': proToken },
+          JSON.stringify({
+            imageBase64: `data:image/png;base64,${VALID_PNG.toString('base64')}`,
+            mimeType: 'image/png',
+          })
+        );
+        assert.equal(valid.status, 200);
+        const validJson = JSON.parse(valid.text);
+        assert.equal(validJson.discardedFromMemory, true);
+        // OCR adapter output containing __proto__ is blocked by filterAllowedOcrPatch
+        assert.equal(validJson.changedFields.length, 0);
+        assert(validJson.warnings.some((w: string) => w.includes('__proto__')));
+
+        // Trailing garbage -> 400 INVALID_BASE64
+        const garbage = await rawRequest(
+          port,
+          'POST',
+          '/api/ocr/extract',
+          { 'Content-Type': 'application/json', 'X-NestWay-Pro-Token': proToken },
+          JSON.stringify({
+            imageBase64: `${VALID_PNG.toString('base64')}!!!GARBAGE!!!`,
+            mimeType: 'image/png',
+          })
+        );
+        assert.equal(garbage.status, 400);
+        assert.equal(JSON.parse(garbage.text).code, 'INVALID_BASE64');
+
+        // Mismatched data: URL MIME -> 415
+        const mismatch = await rawRequest(
+          port,
+          'POST',
+          '/api/ocr/extract',
+          { 'Content-Type': 'application/json', 'X-NestWay-Pro-Token': proToken },
+          JSON.stringify({
+            imageBase64: `data:image/svg+xml;base64,${VALID_PNG.toString('base64')}`,
+            mimeType: 'image/png',
+          })
+        );
+        assert.equal(mismatch.status, 415);
+      }
+    );
+  });
+
+  await test('R2 regression: createSseParser handles split CR/LF & single-space data, runProxyChatTurn rejects premature EOF, extractOcrCandidatePatch scrubs errors', async () => {
+    // \r | \n chunk split + single-space data:
+    const splitEvents: Array<{ event: string; data: unknown }> = [];
+    const p = createSseParser((ev) => splitEvents.push(ev));
+    p.push('event: delta\r');
+    p.push('\ndata: {"text":"유실테스트"}\r\n\r\n');
+    p.push('event: delta\ndata:  two-spaces\n\n');
+    p.flush();
+    assert.deepEqual(splitEvents, [
+      { event: 'delta', data: { text: '유실테스트' } },
+      { event: 'delta', data: ' two-spaces' },
+    ]);
+
+    // runProxyChatTurn premature EOF throws instead of silently returning empty text
+    const truncatedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('event: delta\ndata: {"text":"partial"}\n\n'));
+        controller.close();
+      },
+    });
+    await assert.rejects(
+      () =>
+        runProxyChatTurn({
+          endpoint: 'onboarding',
+          history: [],
+          userMessage: 'hi',
+          currentInputs: DEFAULT_SIMULATION_INPUTS,
+          fetchImpl: (async () =>
+            ({
+              ok: true,
+              status: 200,
+              headers: new Headers({ 'Content-Type': 'text/event-stream' }),
+              body: truncatedStream,
+            }) as Response) as typeof fetch,
+        }),
+      /done|종료/
+    );
+
+    // extractOcrCandidatePatch scrubs byokPassThrough.apiKey from network errors
+    const secretOcrKey = 'sk-OCR-LEAK-777';
+    const file = new File([VALID_PNG], 'cap.png', { type: 'image/png' });
+    await assert.rejects(
+      () =>
+        extractOcrCandidatePatch({
+          file,
+          currentInputs: DEFAULT_SIMULATION_INPUTS,
+          byokPassThrough: { provider: 'openai', model: 'gpt-4.1-mini', apiKey: secretOcrKey },
+          fetchImpl: (async () => {
+            throw new Error(`network failed with key ${secretOcrKey}`);
+          }) as typeof fetch,
+        }),
+      (err: Error) => {
+        assert(!err.message.includes(secretOcrKey), `Leaked BYOK OCR key: ${err.message}`);
+        assert(err.message.includes('[REDACTED_KEY]'));
+        return true;
+      }
+    );
   });
 
   console.log(`Phase 3 API tests passed (${passed} checks).`);

@@ -5921,9 +5921,9 @@ table th,
   font-size: 12px;
   font-weight: 600;
   line-height: 1.3;
-  background: var(--surface-alt, #f4efe6);
-  color: var(--ink-muted, #5c5346);
-  border: 1px solid var(--border, #d8cebd);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  border: 1px solid var(--border-subtle);
   white-space: nowrap;
 }
 
@@ -5946,9 +5946,10 @@ table th,
   gap: 8px;
   padding: 10px 12px;
   border-radius: 10px;
-  background: var(--surface-alt, #f4efe6);
-  border: 1px solid var(--border, #d8cebd);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
   font-size: 12px;
+  color: var(--text-primary);
 }
 
 .turnstile-slot input {
@@ -5956,9 +5957,9 @@ table th,
   min-width: 160px;
   padding: 7px 10px;
   border-radius: 8px;
-  border: 1px solid var(--border, #cfc3b0);
-  background: var(--surface, #ffffff);
-  color: var(--ink, #1f1b16);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-primary);
   font-size: 13px;
 }
 
@@ -5970,10 +5971,10 @@ table th,
   gap: 8px;
   padding: 8px 12px;
   border-radius: 10px;
-  background: var(--surface-alt, #f7f3ec);
-  border: 1px dashed var(--border, #d5cab7);
+  background: var(--bg-subtle);
+  border: 1px dashed var(--border-subtle);
   font-size: 12px;
-  color: var(--ink-muted, #5c5346);
+  color: var(--text-muted);
 }
 
 .ocr-upload-btn {
@@ -5988,10 +5989,11 @@ table th,
   margin-top: 10px;
   padding: 14px 16px;
   border-radius: 12px;
-  background: var(--surface, #ffffff);
-  border: 2px solid #2b6cb0;
+  background: var(--bg-panel);
+  border: 2px solid var(--accent-primary);
   box-shadow: 0 6px 18px rgba(31, 27, 22, 0.08);
   font-size: 13px;
+  color: var(--text-primary);
 }
 
 .ocr-preview-head {
@@ -6007,7 +6009,7 @@ table th,
   margin: 0;
   font-size: 14px;
   font-weight: 700;
-  color: var(--ink, #1f1b16);
+  color: var(--text-primary);
 }
 
 .ocr-discard-badge {
@@ -6035,14 +6037,15 @@ table th,
   gap: 8px;
   padding: 7px 10px;
   border-radius: 8px;
-  background: var(--surface-alt, #f6f2ea);
+  background: var(--bg-surface);
   font-size: 12px;
+  color: var(--text-primary);
 }
 
 .ocr-diff-values {
   font-variant-numeric: tabular-nums;
   font-weight: 600;
-  color: var(--ink, #1f1b16);
+  color: var(--text-primary);
 }
 
 .ocr-warnings {
@@ -6063,12 +6066,35 @@ table th,
   margin-top: 10px;
 }
 
-@media (max-width: 640px) {
+[data-theme='dark'] .proxy-status-pill.is-online,
+[data-theme='dark'] .ocr-discard-badge {
+  background: rgba(52, 211, 153, 0.14);
+  color: #86efac;
+  border-color: rgba(52, 211, 153, 0.35);
+}
+
+[data-theme='dark'] .proxy-status-pill.is-exhausted {
+  background: rgba(253, 164, 175, 0.14);
+  color: #fecdd3;
+  border-color: rgba(253, 164, 175, 0.35);
+}
+
+[data-theme='dark'] .ocr-warnings {
+  background: rgba(251, 191, 36, 0.14);
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.35);
+}
+
+@media screen and (max-width: 640px) {
   .ocr-upload-btn,
   .ocr-preview-actions .btn,
   .turnstile-slot input {
     min-width: 44px;
     min-height: 44px;
+  }
+
+  .turnstile-slot input {
+    font-size: 16px;
   }
 }
 

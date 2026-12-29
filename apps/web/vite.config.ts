@@ -9,7 +9,13 @@ function aiProxyPlugin(): Plugin {
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
         const url = req.url || '';
-        if (!url.startsWith('/api/ai') && !url.startsWith('/api/ocr')) {
+        const pathname = url.split('?')[0] ?? '';
+        const matchesAiOrOcr =
+          pathname === '/api/ai' ||
+          pathname.startsWith('/api/ai/') ||
+          pathname === '/api/ocr' ||
+          pathname.startsWith('/api/ocr/');
+        if (!matchesAiOrOcr) {
           next();
           return;
         }
@@ -29,6 +35,12 @@ function aiProxyPlugin(): Plugin {
             if (typeof res.flushHeaders === 'function') {
               res.flushHeaders();
             }
+            upstreamRes.on('error', () => {
+              if (!res.destroyed) res.destroy();
+            });
+            upstreamRes.on('close', () => {
+              if (!res.writableEnded) res.end();
+            });
             upstreamRes.pipe(res);
           }
         );
@@ -41,11 +53,14 @@ function aiProxyPlugin(): Plugin {
                 message: 'AI/OCR 프록시 서버(포트 ' + apiPort + ')에 연결할 수 없습니다.',
               })
             );
-          } else {
+          } else if (!res.writableEnded) {
             res.end();
           }
         });
-        req.on('aborted', () => upstreamReq.destroy());
+        req.on('error', () => upstreamReq.destroy());
+        res.on('close', () => {
+          if (!res.writableEnded) upstreamReq.destroy();
+        });
         req.pipe(upstreamReq);
       });
     },

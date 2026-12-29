@@ -202,6 +202,15 @@ export function sanitizeOcrCandidatePatch(
     }
   }
 
+  if (
+    candidatePatch.pension?.hasSpouse === false &&
+    merged.warnings.some((w) => w.includes('hasSpouse=false'))
+  ) {
+    allWarnings.push(
+      '배우자 없음(hasSpouse=false) 반영 시 미리보기에 표시된 정리 대상 배우자 항목도 함께 초기화됩니다.'
+    );
+  }
+
   return {
     candidatePatch,
     previewInputs: merged.inputs,
