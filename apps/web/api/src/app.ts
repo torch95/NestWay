@@ -13,7 +13,11 @@ import {
   type Tier2Branch,
   validateSimulationInputs,
 } from '@nestway/agent';
-import { DEFAULT_SIMULATION_INPUTS, type SimulationInputs } from '@nestway/engine';
+import {
+  DEFAULT_SIMULATION_INPUTS,
+  PRESET_SCENARIOS,
+  type SimulationInputs,
+} from '@nestway/engine';
 import { type ApiConfig, loadApiConfig } from './config';
 import { normalizeClaimedMime, runInMemoryOcrExtraction, type OcrHttpError } from './ocr';
 import {
@@ -96,6 +100,25 @@ function writeSseEvent(res: ServerResponse, event: string, data: unknown): void 
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
+function scrubValueSecrets(value: unknown, secret: string, depth = 0): unknown {
+  if (!secret) return value;
+  if (typeof value === 'string') return scrubSecret(value, secret);
+  if (value === null || typeof value !== 'object') return value;
+  if (depth >= 16) return '[MAX_DEPTH]';
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubValueSecrets(item, secret, depth + 1));
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    return value;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[k] = scrubValueSecrets(v, secret, depth + 1);
+  }
+  return out;
+}
+
 function sanitizeHistory(raw: unknown): SimpleChatTurn[] {
   if (!Array.isArray(raw)) return [];
   const out: SimpleChatTurn[] = [];
@@ -113,6 +136,7 @@ function sanitizeHistory(raw: unknown): SimpleChatTurn[] {
 
 const VALID_STAGES: ReadonlySet<string> = new Set(['welcome', 'tier1', 'tier2', 'export']);
 const VALID_TIER1_SLOTS: ReadonlySet<string> = new Set(TIER1_SLOTS);
+const VALID_PRESET_IDS: ReadonlySet<string> = new Set(PRESET_SCENARIOS.map((p) => p.id));
 const VALID_TIER2_BRANCHES: ReadonlySet<string> = new Set([
   'plan_b',
   'corporate',
@@ -128,33 +152,55 @@ function sanitizeInterviewStatus(raw: unknown): InterviewStatus | undefined {
     typeof rec.stage === 'string' && VALID_STAGES.has(rec.stage)
       ? (rec.stage as InterviewStage)
       : 'welcome';
-  const answeredSlots: Tier1Slot[] = Array.isArray(rec.answeredSlots)
-    ? rec.answeredSlots.filter((s): s is Tier1Slot => typeof s === 'string' && VALID_TIER1_SLOTS.has(s))
-    : [];
-  const answeredSet = new Set(answeredSlots);
+  const answeredSet = new Set<Tier1Slot>();
+  if (Array.isArray(rec.answeredSlots)) {
+    for (const s of rec.answeredSlots) {
+      if (typeof s === 'string' && VALID_TIER1_SLOTS.has(s)) {
+        answeredSet.add(s as Tier1Slot);
+        if (answeredSet.size >= TIER1_SLOTS.length) break;
+      }
+    }
+  }
+  const answeredSlots: Tier1Slot[] = Array.from(answeredSet).slice(0, TIER1_SLOTS.length);
   const presetAppliedId =
-    typeof rec.presetAppliedId === 'string' && rec.presetAppliedId.length <= 64
+    typeof rec.presetAppliedId === 'string' && VALID_PRESET_IDS.has(rec.presetAppliedId)
       ? rec.presetAppliedId
       : null;
   const missingTier1Slots: Tier1Slot[] = presetAppliedId
     ? []
     : TIER1_SLOTS.filter((slot) => !answeredSet.has(slot));
-  const nextQuestion =
-    stage === 'welcome'
+  const tier1Complete = missingTier1Slots.length === 0;
+  const nextQuestion = tier1Complete
+    ? null
+    : stage === 'welcome'
       ? TIER1_QUESTIONS[0]
-      : missingTier1Slots.length > 0
-        ? TIER1_QUESTIONS.find((q) => q.slot === missingTier1Slots[0]) ?? null
-        : null;
-  const triggeredBranches: Tier2Branch[] = Array.isArray(rec.triggeredBranches)
-    ? rec.triggeredBranches.filter(
-        (b): b is Tier2Branch => typeof b === 'string' && VALID_TIER2_BRANCHES.has(b)
-      )
-    : [];
-  const exploredBranches: Tier2Branch[] = Array.isArray(rec.exploredBranches)
-    ? rec.exploredBranches.filter(
-        (b): b is Tier2Branch => typeof b === 'string' && VALID_TIER2_BRANCHES.has(b)
-      )
-    : [];
+      : TIER1_QUESTIONS.find((q) => q.slot === missingTier1Slots[0]) ?? null;
+  const triggeredSet = new Set<Tier2Branch>();
+  if (Array.isArray(rec.triggeredBranches)) {
+    for (const b of rec.triggeredBranches) {
+      if (typeof b === 'string' && VALID_TIER2_BRANCHES.has(b)) {
+        triggeredSet.add(b as Tier2Branch);
+        if (triggeredSet.size >= VALID_TIER2_BRANCHES.size) break;
+      }
+    }
+  }
+  const triggeredBranches: Tier2Branch[] = Array.from(triggeredSet).slice(
+    0,
+    VALID_TIER2_BRANCHES.size
+  );
+  const exploredSet = new Set<Tier2Branch>();
+  if (Array.isArray(rec.exploredBranches)) {
+    for (const b of rec.exploredBranches) {
+      if (typeof b === 'string' && VALID_TIER2_BRANCHES.has(b)) {
+        exploredSet.add(b as Tier2Branch);
+        if (exploredSet.size >= VALID_TIER2_BRANCHES.size) break;
+      }
+    }
+  }
+  const exploredBranches: Tier2Branch[] = Array.from(exploredSet).slice(
+    0,
+    VALID_TIER2_BRANCHES.size
+  );
   const activeBranch: Tier2Branch | null =
     typeof rec.activeBranch === 'string' && VALID_TIER2_BRANCHES.has(rec.activeBranch)
       ? (rec.activeBranch as Tier2Branch)
@@ -173,13 +219,13 @@ function sanitizeInterviewStatus(raw: unknown): InterviewStatus | undefined {
     answeredSlots,
     missingTier1Slots,
     nextQuestion,
-    tier1Complete: missingTier1Slots.length === 0,
+    tier1Complete,
     presetAppliedId,
-    diagnosisCompleted: Boolean(rec.diagnosisCompleted),
+    diagnosisCompleted: rec.diagnosisCompleted === true,
     triggeredBranches,
     exploredBranches,
     activeBranch,
-    exported: Boolean(rec.exported),
+    exported: rec.exported === true,
     turnCount,
     progressPercent,
   };
@@ -455,11 +501,15 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
               writeSseEvent(res, 'tool', {
                 name,
                 ok,
-                ...(meta?.args ? { args: meta.args } : {}),
-                ...(meta?.result ? { result: meta.result } : {}),
+                ...(meta?.args ? { args: scrubValueSecrets(meta.args, route.apiKey) } : {}),
+                ...(meta?.result ? { result: scrubValueSecrets(meta.result, route.apiKey) } : {}),
               }),
             onPatch: (inputs, changedFields, warnings) =>
-              writeSseEvent(res, 'patch', { inputs, changedFields, warnings }),
+              writeSseEvent(res, 'patch', {
+                inputs,
+                changedFields,
+                warnings: scrubValueSecrets(warnings, route.apiKey),
+              }),
             onDelta: (text) => writeSseEvent(res, 'delta', { text: scrubSecret(text, route.apiKey) }),
           },
         });
@@ -585,11 +635,15 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
               writeSseEvent(res, 'tool', {
                 name,
                 ok,
-                ...(meta?.args ? { args: meta.args } : {}),
-                ...(meta?.result ? { result: meta.result } : {}),
+                ...(meta?.args ? { args: scrubValueSecrets(meta.args, route.apiKey) } : {}),
+                ...(meta?.result ? { result: scrubValueSecrets(meta.result, route.apiKey) } : {}),
               }),
             onPatch: (inputs, changedFields, warnings) =>
-              writeSseEvent(res, 'patch', { inputs, changedFields, warnings }),
+              writeSseEvent(res, 'patch', {
+                inputs,
+                changedFields,
+                warnings: scrubValueSecrets(warnings, route.apiKey),
+              }),
             onDelta: (text) => writeSseEvent(res, 'delta', { text: scrubSecret(text, route.apiKey) }),
           },
         });

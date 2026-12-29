@@ -39,7 +39,11 @@ function aiProxyPlugin(): Plugin {
               if (!res.destroyed) res.destroy();
             });
             upstreamRes.on('close', () => {
-              if (!res.writableEnded) res.end();
+              if (!upstreamRes.complete) {
+                if (!res.destroyed) res.destroy();
+              } else if (!res.writableEnded) {
+                res.end();
+              }
             });
             upstreamRes.pipe(res);
           }
@@ -53,8 +57,8 @@ function aiProxyPlugin(): Plugin {
                 message: 'AI/OCR 프록시 서버(포트 ' + apiPort + ')에 연결할 수 없습니다.',
               })
             );
-          } else if (!res.writableEnded) {
-            res.end();
+          } else if (!res.destroyed) {
+            res.destroy();
           }
         });
         req.on('error', () => upstreamReq.destroy());

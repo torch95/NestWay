@@ -1273,9 +1273,9 @@ export async function runProxyChatTurn(params: ProxyChatTurnParams): Promise<Pro
         params.onMeta?.({ modelTier, provider, model });
       } else if (ev.event === 'tool') {
         const name = typeof ev.data.name === 'string' ? ev.data.name : '';
-        const ok = Boolean(ev.data.ok);
         const args = isPlainRecord(ev.data.args) ? ev.data.args : undefined;
         const resultRec = isPlainRecord(ev.data.result) ? ev.data.result : undefined;
+        const toolOk = ev.data.ok === true && (resultRec ? resultRec.ok !== false : true);
         const meta: ProxyToolEventMeta | undefined =
           args || resultRec
             ? {
@@ -1283,7 +1283,7 @@ export async function runProxyChatTurn(params: ProxyChatTurnParams): Promise<Pro
                 ...(resultRec
                   ? {
                       result: {
-                        ok: Boolean(resultRec.ok),
+                        ok: resultRec.ok === true,
                         ...(typeof resultRec.appliedPresetId === 'string'
                           ? { appliedPresetId: resultRec.appliedPresetId }
                           : {}),
@@ -1299,8 +1299,8 @@ export async function runProxyChatTurn(params: ProxyChatTurnParams): Promise<Pro
                   : {}),
               }
             : undefined;
-        toolCalls.push({ name, ok });
-        params.onTool?.(name, ok, meta);
+        toolCalls.push({ name, ok: toolOk });
+        params.onTool?.(name, toolOk, meta);
       } else if (ev.event === 'patch') {
         const nextInputs = ev.data.inputs as SimulationInputs | undefined;
         const changedFields = Array.isArray(ev.data.changedFields)
@@ -1366,7 +1366,7 @@ export async function runProxyChatTurn(params: ProxyChatTurnParams): Promise<Pro
       throw new Error('요청이 사용자에 의해 취소되었습니다.');
     }
     const rawMsg = err instanceof Error ? err.message : '프록시 네트워크 오류가 발생했습니다.';
-    const wrapped = new Error(scrubApiKey(rawMsg, byokKey)) as ProxyHttpError;
+    const wrapped = new Error(scrubApiKey(rawMsg, byokKey).slice(0, 500)) as ProxyHttpError;
     if (err && typeof err === 'object') {
       const code = (err as ProxyHttpError).code;
       const status = (err as ProxyHttpError).status;
@@ -1481,7 +1481,7 @@ export async function extractOcrCandidatePatch(params: {
       throw new Error('요청이 사용자에 의해 취소되었습니다.');
     }
     const msg = err instanceof Error ? err.message : 'OCR 네트워크 오류가 발생했습니다.';
-    throw new Error(scrubApiKey(msg, byokKey));
+    throw new Error(scrubApiKey(msg, byokKey).slice(0, 500));
   } finally {
     link.cleanup();
   }

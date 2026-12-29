@@ -342,7 +342,7 @@ export function createDefaultLlmAdapter(fetchImpl: typeof fetch = fetch): LlmPro
             finished = true;
             break;
           }
-          if (content) contents.push({ role: 'model', ...content });
+          if (content) contents.push({ ...content, role: 'model' });
           const responseParts = fnCalls.map((part) => {
             const fc = part.functionCall as Record<string, unknown>;
             const name = typeof fc.name === 'string' ? fc.name : '';
@@ -554,9 +554,8 @@ const OCR_SYSTEM_PROMPT = [
   '- corporate: executiveCount, executiveSalaryMonthly, annualFixedMaintenanceFee',
 ].join('\n');
 
-function extractBalancedJsonObject(text: string): string | null {
-  const start = text.indexOf('{');
-  if (start === -1) return null;
+function extractBalancedJsonObjectFrom(text: string, start: number): string | null {
+  if (start < 0 || text[start] !== '{') return null;
   let depth = 0;
   let inString = false;
   let escaped = false;
@@ -597,17 +596,22 @@ function tryParseJsonRecord(candidate: string): Record<string, unknown> | null {
 
 function extractJsonObjectFromText(text: string): Record<string, unknown> {
   const trimmed = text.trim();
-  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch) {
+  for (const fenceMatch of trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
     const fromFence = tryParseJsonRecord(fenceMatch[1].trim());
     if (fromFence) return fromFence;
   }
   const direct = tryParseJsonRecord(trimmed);
   if (direct) return direct;
-  const balanced = extractBalancedJsonObject(trimmed);
-  if (balanced) {
-    const fromBalanced = tryParseJsonRecord(balanced);
-    if (fromBalanced) return fromBalanced;
+  let cursor = 0;
+  while (cursor < trimmed.length) {
+    const start = trimmed.indexOf('{', cursor);
+    if (start === -1) break;
+    const balanced = extractBalancedJsonObjectFrom(trimmed, start);
+    if (balanced) {
+      const fromBalanced = tryParseJsonRecord(balanced);
+      if (fromBalanced) return fromBalanced;
+    }
+    cursor = start + 1;
   }
   throw new Error('OCR 응답이 유효한 JSON 객체 형식이 아닙니다.');
 }

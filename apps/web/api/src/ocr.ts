@@ -1,6 +1,11 @@
 // Memory-only OCR extraction pipeline.
 // SECURITY INVARIANT: ZERO filesystem imports, ZERO temp files, imageBuffer.fill(0) in finally.
-import { findForbiddenKey, validateAndMergePatch } from '@nestway/agent';
+import {
+  MAX_JSON_DEPTH,
+  exceedsJsonDepth,
+  findForbiddenKey,
+  validateAndMergePatch,
+} from '@nestway/agent';
 import { DEFAULT_SIMULATION_INPUTS, type SimulationInputs } from '@nestway/engine';
 import type { OcrProviderAdapter } from './providers';
 import type { SelectedModelRoute } from './router';
@@ -124,6 +129,11 @@ function filterAllowedOcrPatch(
   const filtered: Record<string, Record<string, unknown>> = {};
   if (!isPlainRecord(rawPatch)) {
     warnings.push('OCR 추출 결과가 객체 형식이 아니어서 무시되었습니다.');
+    return { filtered, warnings };
+  }
+
+  if (exceedsJsonDepth(rawPatch, MAX_JSON_DEPTH)) {
+    warnings.push('OCR 추출 결과가 허용 중첩 깊이를 초과하여 차단되었습니다.');
     return { filtered, warnings };
   }
 

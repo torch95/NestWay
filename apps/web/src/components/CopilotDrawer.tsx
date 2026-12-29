@@ -2,7 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   LEGAL_DISCLAIMER_KR,
   PII_MINIMIZATION_WARNING_KR,
+  type AgentToolName,
   type InterviewState,
+  type ToolResult,
   getInterviewStatus,
 } from '@nestway/agent';
 import type { SimulationInputs } from '@nestway/engine';
@@ -233,6 +235,30 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
           onPatchApplied: (nextInputs) => {
             onApplyExternalInputs(nextInputs, '✓ Pro 코파일럿이 입력값을 업데이트했습니다');
           },
+          onTool: (toolName, ok, meta) => {
+            if (!ok) return;
+            const toolResult: ToolResult = {
+              ok: true,
+              data: {
+                ...(meta?.result?.appliedPresetId
+                  ? { appliedPresetId: meta.result.appliedPresetId }
+                  : {}),
+                ...(meta?.result?.triggeredTier2Branches
+                  ? { triggeredTier2Branches: meta.result.triggeredTier2Branches }
+                  : {}),
+              },
+            };
+            const updated = advanceInterviewFromToolCall(
+              runningState,
+              toolName as AgentToolName,
+              toolResult,
+              meta?.args
+            );
+            if (updated !== runningState) {
+              runningState = updated;
+              onUpdateInterviewState?.(updated);
+            }
+          },
         });
         onAppendMessage({
           id: makeMsgId(),
@@ -255,8 +281,10 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
         createdAt: Date.now(),
       });
     } finally {
-      abortRef.current = null;
-      setIsSending(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setIsSending(false);
+      }
     }
   };
 

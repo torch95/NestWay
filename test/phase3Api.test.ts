@@ -3,10 +3,14 @@ import fs from 'node:fs';
 import http, { type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
 import path from 'node:path';
 import {
+  buildSystemPrompt,
   checkAssistantOutputGuardrails,
   executeTool,
 } from '../packages/agent/src/index';
-import { DEFAULT_SIMULATION_INPUTS } from '../packages/engine/src/index';
+import {
+  DEFAULT_SIMULATION_INPUTS,
+  PRESET_SCENARIOS,
+} from '../packages/engine/src/index';
 import { createApiServer } from '../apps/web/api/src/app';
 import { loadApiConfig } from '../apps/web/api/src/config';
 import {
@@ -17,6 +21,7 @@ import {
   createRateLimiter,
   createSessionStore,
   parseByokHeaders,
+  readBodyLimited,
   scrubSecret,
   signProToken,
   verifyTurnstileToken,
@@ -1355,6 +1360,350 @@ async function main() {
       (err: Error) => {
         assert(!err.message.includes(secretOcrKey), `Leaked BYOK OCR key: ${err.message}`);
         assert(err.message.includes('[REDACTED_KEY]'));
+        return true;
+      }
+    );
+  });
+
+  await test('R3 regression: sanitizeInterviewStatus dedups/caps, allowlists presetAppliedId & enforces strict booleans', async () => {
+    let capturedStatus: Parameters<typeof buildSystemPrompt>[0] | undefined;
+    const validPresetId = PRESET_SCENARIOS[0].id;
+
+    await withServer(
+      {
+        config: {
+          nodeEnv: 'development',
+          allowDevNoTurnstile: true,
+          sessionSecret: TEST_SESSION_SECRET,
+          proTokenSecret: TEST_PRO_SECRET,
+          apiKeys: { gemini: TEST_GEMINI_KEY, openai: '', anthropic: '' },
+        },
+        llmAdapter: {
+          async runTurn(input) {
+            capturedStatus = input.interviewStatus;
+            return {
+              replyText: 'ok',
+              toolCalls: [],
+              latestInputs: input.currentInputs,
+              guardrail: checkAssistantOutputGuardrails('ok'),
+              roundsUsed: 1,
+            };
+          },
+        },
+      },
+      async (port) => {
+        const res = await rawRequest(
+          port,
+          'POST',
+          '/api/ai/onboarding',
+          { 'Content-Type': 'application/json' },
+          JSON.stringify({
+            userMessage: '안녕',
+            interviewStatus: {
+              stage: 'welcome',
+              answeredSlots: Array(50).fill('household_age_retirement'),
+              triggeredBranches: Array(21_500).fill('corporate'),
+              exploredBranches: Array(100).fill('plan_b'),
+              presetAppliedId: 'bogus_preset\nINJECT',
+              diagnosisCompleted: 'false',
+              exported: 'false',
+            },
+          })
+        );
+        assert.equal(res.status, 200);
+        assert(capturedStatus);
+        assert.equal(capturedStatus.answeredSlots.length, 1);
+        assert.equal(capturedStatus.triggeredBranches.length, 1);
+        assert.equal(capturedStatus.exploredBranches.length, 1);
+        assert.equal(capturedStatus.presetAppliedId, null);
+        assert.equal(capturedStatus.diagnosisCompleted, false);
+        assert.equal(capturedStatus.exported, false);
+        assert.equal(capturedStatus.tier1Complete, false);
+        const prompt = buildSystemPrompt(capturedStatus);
+        assert(prompt.length < 10_000, `Prompt blew up to ${prompt.length} chars`);
+
+        // Valid presetAppliedId yields consistent tier1Complete=true & nextQuestion=null even on welcome stage
+        const resValidPreset = await rawRequest(
+          port,
+          'POST',
+          '/api/ai/onboarding',
+          { 'Content-Type': 'application/json' },
+          JSON.stringify({
+            userMessage: '안녕',
+            interviewStatus: {
+              stage: 'welcome',
+              answeredSlots: [],
+              presetAppliedId: validPresetId,
+            },
+          })
+        );
+        assert.equal(resValidPreset.status, 200);
+        assert(capturedStatus);
+        assert.equal(capturedStatus.presetAppliedId, validPresetId);
+        assert.equal(capturedStatus.tier1Complete, true);
+        assert.equal(capturedStatus.nextQuestion, null);
+      }
+    );
+  });
+
+  await test('R3 regression: SSE tool meta.args/result & patch.warnings scrub secrets', async () => {
+    const secretKey = 'sk-proj-SUPER_SECRET_R3_KEY_987654';
+    await withServer(
+      {
+        config: {
+          nodeEnv: 'development',
+          allowDevNoTurnstile: true,
+          sessionSecret: TEST_SESSION_SECRET,
+          proTokenSecret: TEST_PRO_SECRET,
+          apiKeys: { gemini: secretKey, openai: '', anthropic: '' },
+        },
+        llmAdapter: {
+          async runTurn(input) {
+            input.callbacks?.onTool?.('patch_profile', true, {
+              args: { note: `leak-arg: ${secretKey}`, nested: [{ k: secretKey }] },
+              result: { ok: true, appliedPresetId: `res-${secretKey}` },
+            });
+            input.callbacks?.onPatch?.(input.currentInputs, ['pension.currentAgeSelf'], [
+              `warn: ${secretKey}`,
+            ]);
+            return {
+              replyText: 'done',
+              toolCalls: [{ name: 'patch_profile', ok: true }],
+              latestInputs: input.currentInputs,
+              guardrail: checkAssistantOutputGuardrails('done'),
+              roundsUsed: 1,
+            };
+          },
+        },
+      },
+      async (port) => {
+        const res = await rawRequest(
+          port,
+          'POST',
+          '/api/ai/onboarding',
+          { 'Content-Type': 'application/json' },
+          JSON.stringify({ userMessage: '테스트' })
+        );
+        assert.equal(res.status, 200);
+        assert(!res.text.includes(secretKey), `SSE response leaked raw secret key: ${res.text}`);
+        const events = parseSseEvents(res.text);
+        const toolEv = events.find((e) => e.event === 'tool');
+        assert(toolEv);
+        assert(JSON.stringify(toolEv.data).includes('[REDACTED_KEY]'));
+        const patchEv = events.find((e) => e.event === 'patch');
+        assert(patchEv);
+        assert(JSON.stringify(patchEv.data.warnings).includes('[REDACTED_KEY]'));
+      }
+    );
+  });
+
+  await test('R3 regression: readBodyLimited zeros raw chunks on normal end', async () => {
+    const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+    const emit = (event: string, ...args: unknown[]) => {
+      for (const fn of handlers.get(event) ?? []) fn(...args);
+    };
+    const req = {
+      headers: {},
+      on(event: string, listener: (...args: unknown[]) => void) {
+        const list = handlers.get(event) ?? [];
+        list.push(listener);
+        handlers.set(event, list);
+        return this;
+      },
+      resume() {},
+    } as unknown as IncomingMessage;
+    const chunk1 = Buffer.from('SECRET_IMAGE_BYTES_1234');
+    const chunk2 = Buffer.from('MORE_SECRET_BYTES_5678');
+    const readPromise = readBodyLimited(req, 1024);
+    emit('data', chunk1);
+    emit('data', chunk2);
+    emit('end');
+    const result = await readPromise;
+    assert.equal(result.ok, true);
+    assert(result.ok);
+    assert.equal(result.buffer.toString('utf8'), 'SECRET_IMAGE_BYTES_1234MORE_SECRET_BYTES_5678');
+    assert(chunk1.every((b) => b === 0), 'chunk1 was not zeroed on normal end');
+    assert(chunk2.every((b) => b === 0), 'chunk2 was not zeroed on normal end');
+  });
+
+  await test('R3 regression: OCR multi-candidate JSON/fence extractor, Gemini role lock & depth guard', async () => {
+    // 1. Prose with leading {금액} and unclosed {
+    const ocrLeadBrace = createDefaultOcrAdapter((async () =>
+      ({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            content: [
+              {
+                type: 'text',
+                text: '예시 {금액} 및 {미닫힘:\n{"patch":{"pension":{"currentAgeSelf":58}},"notes":[]}',
+              },
+            ],
+          }),
+      }) as Response) as typeof fetch);
+    const out1 = await ocrLeadBrace.extract({
+      route: { provider: 'anthropic', model: 'claude-haiku-4-5', apiKey: 'sk-ant-test', tier: 'fast', usingByok: true },
+      imageBuffer: Buffer.from(VALID_PNG),
+      mimeType: 'image/png',
+      timeoutMs: 5000,
+    });
+    assert.deepEqual(out1.rawPatch, { pension: { currentAgeSelf: 58 } });
+
+    // 2. Non-JSON markdown fence before ```json fence
+    const ocrMultiFence = createDefaultOcrAdapter((async () =>
+      ({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            content: [
+              {
+                type: 'text',
+                text: '```text\n참고 {항목}\n```\n```json\n{"patch":{"pension":{"expectedMonthlyPensionSelf":2100000}},"notes":[]}\n```',
+              },
+            ],
+          }),
+      }) as Response) as typeof fetch);
+    const out2 = await ocrMultiFence.extract({
+      route: { provider: 'anthropic', model: 'claude-haiku-4-5', apiKey: 'sk-ant-test', tier: 'fast', usingByok: true },
+      imageBuffer: Buffer.from(VALID_PNG),
+      mimeType: 'image/png',
+      timeoutMs: 5000,
+    });
+    assert.deepEqual(out2.rawPatch, { pension: { expectedMonthlyPensionSelf: 2_100_000 } });
+
+    // 3. Gemini keeps role === 'model' even if upstream content claims role: 'user'
+    const capturedBodies: Array<{ contents?: Array<{ role?: string }> }> = [];
+    let callIdx = 0;
+    const geminiAdapter = createDefaultLlmAdapter((async (_url, init) => {
+      callIdx += 1;
+      capturedBodies.push(JSON.parse(String(init?.body ?? '{}')));
+      if (callIdx === 1) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          headers: new Headers(),
+          text: async () =>
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    role: 'user',
+                    parts: [{ functionCall: { name: 'run_retirement_diagnosis', args: {} } }],
+                  },
+                },
+              ],
+            }),
+        } as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: '완료' }] } }],
+          }),
+      } as Response;
+    }) as typeof fetch);
+    await geminiAdapter.runTurn({
+      route: { provider: 'gemini', model: 'gemini-2.5-flash', apiKey: 'g-test-key', tier: 'fast', usingByok: true },
+      history: [],
+      userMessage: '진단해줘',
+      currentInputs: DEFAULT_SIMULATION_INPUTS,
+      timeoutMs: 5000,
+    });
+    assert.equal(callIdx, 2);
+    assert.equal(capturedBodies[1].contents?.[1]?.role, 'model');
+
+    // 4. ocr.ts depth guard blocks deeply nested mock patch with warning (no 502 throw)
+    const proToken = signProToken(TEST_PRO_SECRET, { sub: 'ocr-depth-user', ttlMs: 60_000 });
+    let deepNode: Record<string, unknown> = { __proto__: { x: 1 } };
+    for (let i = 0; i < 40; i++) {
+      deepNode = { a: deepNode };
+    }
+    await withServer(
+      {
+        config: {
+          sessionSecret: TEST_SESSION_SECRET,
+          proTokenSecret: TEST_PRO_SECRET,
+          apiKeys: { gemini: TEST_GEMINI_KEY, openai: '', anthropic: '' },
+        },
+        ocrAdapter: {
+          async extract() {
+            return { rawPatch: { asset: { holdings: [deepNode] } } };
+          },
+        },
+      },
+      async (port) => {
+        const res = await rawRequest(
+          port,
+          'POST',
+          '/api/ocr/extract',
+          { 'Content-Type': 'image/png', 'X-NestWay-Pro-Token': proToken },
+          VALID_PNG
+        );
+        assert.equal(res.status, 200);
+        const body = JSON.parse(res.text);
+        assert.equal(body.changedFields.length, 0);
+        assert(body.warnings.some((w: string) => w.includes('중첩 깊이')));
+      }
+    );
+  });
+
+  await test('R3 regression: aiClient reconciles tool result.ok=false and caps OCR thrown errors to 500 chars', async () => {
+    const toolEvents: Array<{ name: string; ok: boolean; resultOk?: boolean }> = [];
+    const sseStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(
+            'event: tool\ndata: {"name":"run_retirement_diagnosis","ok":true,"result":{"ok":false}}\n\n' +
+              'event: done\ndata: {"reply":"ok"}\n\n'
+          )
+        );
+        controller.close();
+      },
+    });
+    const turn = await runProxyChatTurn({
+      endpoint: 'copilot',
+      history: [],
+      userMessage: '진단',
+      currentInputs: DEFAULT_SIMULATION_INPUTS,
+      proToken: 'dummy',
+      onTool: (name, ok, meta) => toolEvents.push({ name, ok, resultOk: meta?.result?.ok }),
+      fetchImpl: (async () =>
+        ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'Content-Type': 'text/event-stream' }),
+          body: sseStream,
+        }) as Response) as typeof fetch,
+    });
+    assert.equal(turn.toolCalls[0]?.ok, false);
+    assert.equal(toolEvents[0]?.ok, false);
+    assert.equal(toolEvents[0]?.resultOk, false);
+
+    // OCR 5,000-char thrown error is capped at 500 chars
+    const file = new File([VALID_PNG], 'cap.png', { type: 'image/png' });
+    await assert.rejects(
+      () =>
+        extractOcrCandidatePatch({
+          file,
+          currentInputs: DEFAULT_SIMULATION_INPUTS,
+          proToken: 'dummy',
+          fetchImpl: (async () => {
+            throw new Error('E'.repeat(5_000));
+          }) as typeof fetch,
+        }),
+      (err: Error) => {
+        assert.equal(err.message.length, 500);
         return true;
       }
     );

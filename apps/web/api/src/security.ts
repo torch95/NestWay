@@ -510,8 +510,11 @@ export function createRateLimiter(options: {
   const windowMs = options.windowMs ?? 60_000;
   const maxKeys = options.maxKeys ?? RATE_LIMIT_MAX_KEYS;
   const hits = new Map<string, number[]>();
+  const pruneThrottleMs = Math.max(1_000, Math.floor(windowMs / 4));
+  let lastPruneMs = 0;
 
-  const pruneExpired = (cutoff: number) => {
+  const pruneExpired = (cutoff: number, now: number) => {
+    lastPruneMs = now;
     for (const [k, timestamps] of hits.entries()) {
       const recent = timestamps.filter((t) => t > cutoff);
       if (recent.length === 0) {
@@ -540,7 +543,14 @@ export function createRateLimiter(options: {
       recent.push(now);
       setRefreshed(key, recent);
       if (hits.size > maxKeys) {
-        pruneExpired(cutoff);
+        const oldestEntry = hits.entries().next().value;
+        const oldestTimestamps = oldestEntry ? oldestEntry[1] : undefined;
+        const oldestExpired =
+          oldestTimestamps !== undefined &&
+          (oldestTimestamps.length === 0 || oldestTimestamps[oldestTimestamps.length - 1] <= cutoff);
+        if (oldestExpired || now - lastPruneMs >= pruneThrottleMs) {
+          pruneExpired(cutoff, now);
+        }
         while (hits.size > maxKeys) {
           const oldest = hits.keys().next().value;
           if (oldest === undefined) break;
@@ -616,7 +626,9 @@ export async function readBodyLimited(
     req.on('end', () => {
       if (settled) return;
       ended = true;
-      finish({ ok: true, buffer: Buffer.concat(chunks, total) });
+      const buffer = Buffer.concat(chunks, total);
+      clearChunks();
+      finish({ ok: true, buffer });
     });
 
     req.on('aborted', () => {
