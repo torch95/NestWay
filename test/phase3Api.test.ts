@@ -2374,6 +2374,150 @@ async function main() {
     assert.equal(scrubSecret(`echo=${lowerHit}!`, denseKey), 'echo=[REDACTED_KEY]!');
   });
 
+  await test('R8 regression: Object.create prototype-chain toJSON bypasses blocked before own toJSON lookup', async () => {
+    const secretKey = 'sk-r8-PROTO_TOJSON_BYPASS_SECRET_334455';
+    const rawBytes = Array.from(Buffer.from(secretKey, 'utf8'));
+    const rawBytesJson = JSON.stringify(rawBytes);
+
+    let trapCount = 0;
+    let toJsonCalls = 0;
+    let vmTrapCount = 0;
+
+    await withServer(
+      {
+        config: {
+          nodeEnv: 'development',
+          allowDevNoTurnstile: true,
+          sessionSecret: TEST_SESSION_SECRET,
+          proTokenSecret: TEST_PRO_SECRET,
+          apiKeys: { gemini: secretKey, openai: '', anthropic: '' },
+        },
+        llmAdapter: {
+          async runTurn(input) {
+            const proxyWithToJson = new Proxy(
+              {
+                toJSON() {
+                  toJsonCalls += 1;
+                  return rawBytes;
+                },
+              },
+              {
+                get(t, p, r) {
+                  trapCount += 1;
+                  return Reflect.get(t, p, r);
+                },
+              }
+            );
+
+            const proxiedBuffer = new Proxy(Buffer.from(secretKey, 'utf8'), {
+              get(t, p) {
+                trapCount += 1;
+                const v = Reflect.get(t, p);
+                return typeof v === 'function' ? v.bind(t) : v;
+              },
+            });
+
+            const crossRealmAbWithToJson = vm.runInNewContext(
+              `new ArrayBuffer(${rawBytes.length})`
+            ) as ArrayBuffer;
+            new Uint8Array(crossRealmAbWithToJson).set(rawBytes);
+            Object.defineProperty(crossRealmAbWithToJson, 'toJSON', {
+              value: () => {
+                toJsonCalls += 1;
+                return Array.from(new Uint8Array(crossRealmAbWithToJson));
+              },
+            });
+
+            const plainObjWithToJson = {
+              toJSON() {
+                toJsonCalls += 1;
+                return rawBytes;
+              },
+            };
+
+            const createVmProxy = vm.runInNewContext(
+              '(bytes, onTrap, onToJson) => new Proxy({ toJSON() { onToJson(); return bytes; } }, { get(t, p, r) { onTrap(); return Reflect.get(t, p, r); } })'
+            ) as (bytes: number[], onTrap: () => void, onToJson: () => void) => object;
+            const crossRealmVmProxy = createVmProxy(
+              rawBytes,
+              () => {
+                vmTrapCount += 1;
+              },
+              () => {
+                toJsonCalls += 1;
+              }
+            );
+
+            const nullProtoOwnToJson = Object.create(null) as Record<string, unknown>;
+            nullProtoOwnToJson.toJSON = () => ({ leaked: secretKey });
+
+            const plainOwnToJson = {
+              toJSON: () => ({ leaked: secretKey }),
+            };
+
+            const validDate = new Date('2026-06-15T12:00:00.000Z');
+            const crossRealmDate = vm.runInNewContext(
+              "new Date('2026-07-20T08:30:00.000Z')"
+            ) as Date;
+            const invalidDate = new Date(NaN);
+
+            input.callbacks?.onTool?.('patch_profile', true, {
+              args: {
+                fromProxyWithToJson: Object.create(proxyWithToJson),
+                fromProxiedBuffer: Object.create(proxiedBuffer),
+                fromCrossRealmAb: Object.create(crossRealmAbWithToJson),
+                fromPlainObjWithToJson: Object.create(plainObjWithToJson),
+                fromCrossRealmVmProxy: Object.create(crossRealmVmProxy),
+                validDate,
+                crossRealmDate,
+                invalidDate,
+                plainOwnToJson,
+                nullProtoOwnToJson,
+              },
+              result: { ok: true },
+            });
+            return {
+              replyText: 'ok',
+              toolCalls: [{ name: 'patch_profile', ok: true }],
+              guardrail: { safe: true, warnings: [], requiredDisclaimer: 'd', detectedPiiTypes: [] },
+              latestInputs: input.currentInputs,
+              roundsUsed: 1,
+            };
+          },
+        },
+      },
+      async (port) => {
+        const res = await rawRequest(
+          port,
+          'POST',
+          '/api/ai/onboarding',
+          { 'Content-Type': 'application/json' },
+          JSON.stringify({ userMessage: '테스트' })
+        );
+        assert.equal(res.status, 200);
+        assert(!res.text.includes(secretKey), 'must not leak raw secret');
+        assert(!res.text.includes(rawBytesJson), 'must not leak raw byte array');
+        assert.equal(trapCount, 0, 'expected zero Proxy trap invocations');
+        assert.equal(vmTrapCount, 0, 'expected zero cross-realm VM Proxy trap invocations');
+        assert.equal(toJsonCalls, 0, 'expected zero inherited toJSON invocations');
+
+        const toolEv = parseSseEvents(res.text).find((e) => e.event === 'tool');
+        assert(toolEv, 'tool event expected');
+        const args = toolEv.data.args as Record<string, unknown>;
+        assert.equal(args.fromProxyWithToJson, '[NON_PLAIN_OBJECT]');
+        assert.equal(args.fromProxiedBuffer, '[NON_PLAIN_OBJECT]');
+        assert.equal(args.fromCrossRealmAb, '[NON_PLAIN_OBJECT]');
+        assert.equal(args.fromPlainObjWithToJson, '[NON_PLAIN_OBJECT]');
+        assert.equal(args.fromCrossRealmVmProxy, '[NON_PLAIN_OBJECT]');
+        assert.equal(args.validDate, '2026-06-15T12:00:00.000Z');
+        assert.equal(args.crossRealmDate, '2026-07-20T08:30:00.000Z');
+        assert.equal(args.invalidDate, null);
+        assert.deepEqual(args.plainOwnToJson, { leaked: '[REDACTED_KEY]' });
+        assert.deepEqual(args.nullProtoOwnToJson, { leaked: '[REDACTED_KEY]' });
+      }
+    );
+  });
+
   console.log(`Phase 3 API tests passed (${passed} checks).`);
 }
 

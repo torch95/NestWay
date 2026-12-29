@@ -160,6 +160,8 @@ declare module 'node:http' {
 declare module 'node:util' {
   export const types: {
     isAnyArrayBuffer(value: unknown): value is ArrayBufferLike;
+    isDate(value: unknown): boolean;
+    isNativeError(value: unknown): boolean;
     isProxy(value: unknown): boolean;
   };
 }

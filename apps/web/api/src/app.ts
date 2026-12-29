@@ -115,41 +115,62 @@ function scrubValueSecrets(
   if (depth >= 16) return '[MAX_DEPTH]';
   if (seen.has(value)) return '[CIRCULAR_OR_SHARED]';
   seen.add(value);
-  if (ArrayBuffer.isView(value) || utilTypes.isAnyArrayBuffer(value) || utilTypes.isProxy(value)) {
+  if (
+    ArrayBuffer.isView(value) ||
+    utilTypes.isAnyArrayBuffer(value) ||
+    utilTypes.isProxy(value)
+  ) {
     return '[NON_PLAIN_OBJECT]';
   }
-  let toJsonFn: unknown;
-  try {
-    toJsonFn = (value as { toJSON?: unknown }).toJSON;
-  } catch {
-    return '[UNSERIALIZABLE]';
-  }
-  if (typeof toJsonFn === 'function') {
-    let serialized: unknown;
+  if (Array.isArray(value)) {
     try {
-      serialized = (toJsonFn as () => unknown).call(value);
+      return value.map((item) => scrubValueSecrets(item, secret, depth + 1, seen));
     } catch {
       return '[UNSERIALIZABLE]';
     }
-    return scrubValueSecrets(serialized, secret, depth + 1, seen);
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => scrubValueSecrets(item, secret, depth + 1, seen));
+  if (utilTypes.isDate(value)) {
+    try {
+      const ms = Date.prototype.getTime.call(value);
+      if (!Number.isFinite(ms)) return null;
+      return scrubSecret(Date.prototype.toISOString.call(value), secret);
+    } catch {
+      return '[UNSERIALIZABLE]';
+    }
   }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    if (value instanceof Error) {
-      return scrubSecret(value.message, secret);
+  let proto: unknown;
+  try {
+    proto = Object.getPrototypeOf(value);
+  } catch {
+    return '[UNSERIALIZABLE]';
+  }
+  if (proto !== null && proto !== Object.prototype) {
+    if (value instanceof Error || utilTypes.isNativeError(value)) {
+      try {
+        return scrubSecret(String((value as Error).message), secret);
+      } catch {
+        return '[UNSERIALIZABLE]';
+      }
     }
     return '[NON_PLAIN_OBJECT]';
   }
-  const out: Record<string, unknown> = {};
+  try {
+    if (Object.prototype.hasOwnProperty.call(value, 'toJSON')) {
+      const toJson = (value as { toJSON?: unknown }).toJSON;
+      if (typeof toJson === 'function') {
+        return scrubValueSecrets(toJson.call(value), secret, depth + 1, seen);
+      }
+    }
+  } catch {
+    return '[UNSERIALIZABLE]';
+  }
   let entries: Array<[string, unknown]>;
   try {
     entries = Object.entries(value as Record<string, unknown>);
   } catch {
     return '[UNSERIALIZABLE]';
   }
+  const out: Record<string, unknown> = {};
   for (const [k, v] of entries) {
     const safeKey = scrubSecret(k, secret);
     if (UNSAFE_OBJECT_KEYS.has(safeKey)) continue;
