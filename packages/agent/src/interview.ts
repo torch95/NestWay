@@ -134,6 +134,8 @@ export function getInterviewStatus(state: InterviewState): InterviewStatus {
         ? TIER1_QUESTIONS.find((q) => q.slot === missingTier1Slots[0]) ?? null
         : null;
 
+  const answeredCanonicalCount = TIER1_SLOTS.filter((slot) => answeredSet.has(slot)).length;
+
   let progressPercent = 0;
   if (state.exported) {
     progressPercent = 100;
@@ -144,7 +146,7 @@ export function getInterviewStatus(state: InterviewState): InterviewStatus {
   } else if (state.presetAppliedId) {
     progressPercent = 65;
   } else {
-    progressPercent = Math.round((state.answeredSlots.length / TIER1_SLOTS.length) * 65);
+    progressPercent = Math.round((answeredCanonicalCount / TIER1_SLOTS.length) * 65);
   }
 
   return {
@@ -162,6 +164,11 @@ export function getInterviewStatus(state: InterviewState): InterviewStatus {
     turnCount: state.turnCount,
     progressPercent,
   };
+}
+
+function hasAllTier1Slots(state: InterviewState): boolean {
+  const answeredSet = new Set(state.answeredSlots);
+  return TIER1_SLOTS.every((slot) => answeredSet.has(slot));
 }
 
 function addUnique<T>(list: readonly T[], items: readonly T[]): T[] {
@@ -344,7 +351,9 @@ export function advanceInterviewState(
       };
 
     case 'answer_slots': {
-      const answeredSlots = addUnique(state.answeredSlots, event.slots);
+      const allowedSet = new Set<string>(TIER1_SLOTS);
+      const validSlots = event.slots.filter((s) => allowedSet.has(s));
+      const answeredSlots = addUnique(state.answeredSlots, validSlots);
       const nextStage = state.stage === 'welcome' ? 'tier1' : state.stage;
       return {
         ...state,
@@ -387,7 +396,7 @@ export function advanceInterviewState(
     }
 
     case 'request_export': {
-      const canExport = state.presetAppliedId !== null || state.answeredSlots.length >= TIER1_SLOTS.length;
+      const canExport = state.presetAppliedId !== null || hasAllTier1Slots(state);
       if (!canExport) {
         return {
           ...state,
@@ -403,7 +412,7 @@ export function advanceInterviewState(
     }
 
     case 'mark_exported': {
-      const canExport = state.presetAppliedId !== null || state.answeredSlots.length >= TIER1_SLOTS.length;
+      const canExport = state.presetAppliedId !== null || hasAllTier1Slots(state);
       if (!canExport) {
         return {
           ...state,

@@ -13,6 +13,7 @@ import {
   STARTER_SHELTERED_ETF_HOLDINGS,
   type SimulationInputs,
   assessSincereFiling,
+  calculateRegionalHealthInsurance,
   claimStartAge,
   evaluateDependentEligibility,
   getStatutoryPensionAge,
@@ -136,11 +137,10 @@ const PERSONAS: readonly PersonaCase[] = [
         corporateExit: { lumpSumGross: { netPocketedValue: number } };
         noCorporation: boolean;
       }>('diagnose_corporate_and_tax_cliffs', { inputs });
+      assert(corp.noCorporation === false, 'hybrid-50-55-corp50 must have corporation');
+      assert(diag.recommendation.corporateRatio > 0, 'corporateRatio must be > 0');
       assert(Number.isFinite(corp.corporateExit.lumpSumGross.netPocketedValue), 'exit metrics must be finite');
-      assert(corp.breakEven !== undefined, 'breakEven must exist');
-      if (corp.noCorporation) {
-        assert((corp as unknown as { corporateReferenceNote?: string }).corporateReferenceNote?.includes('참고치') === true, 'reference annotation required if noCorporation');
-      }
+      assert(corp.breakEven.isAboveBreakEven === true, 'hybrid-50-55-corp50 must be above break-even');
     },
   },
   {
@@ -224,10 +224,12 @@ const PERSONAS: readonly PersonaCase[] = [
       const base = presetInputs('standard-50-60');
       const patched = mustOk<{ inputs: SimulationInputs }>('patch_profile', {
         currentInputs: base,
-        patch: { cashflow: { targetNetMonthlyLivingExpense: 5_500_000 } },
+        patch: { cashflow: { targetNetMonthlyLivingExpense: 6_500_000 } },
       });
       const diag = mustOk<{
         isBorderlineSurvival: boolean;
+        shouldShowPlanB: boolean;
+        survivalProbabilityPercent: number;
         survivalAssumptionText: string;
         verdict: { level: string };
       }>('run_retirement_diagnosis', { inputs: patched.inputs });
@@ -237,9 +239,15 @@ const PERSONAS: readonly PersonaCase[] = [
       assert(diag.survivalAssumptionText.includes('표본오차'), 'MC assumption text must mention sampling error');
       assert(planB.mcNote.includes('별도'), 'Plan B must clarify MC survival is separate');
       assert(
-        typeof diag.isBorderlineSurvival === 'boolean' && typeof planB.deterministicMet === 'boolean',
-        'flags must be booleans'
+        diag.isBorderlineSurvival === true,
+        `expected borderline MC survival, got ${diag.survivalProbabilityPercent}% (isBorderline=${diag.isBorderlineSurvival})`
       );
+      assert(
+        diag.verdict.level === 'caution',
+        `expected caution verdict on borderline MC, got ${diag.verdict.level}`
+      );
+      assert(planB.deterministicMet === true, 'expected deterministicMet=true at 6.5M living expense');
+      assert(diag.shouldShowPlanB === true, 'borderline caution scenario must trigger shouldShowPlanB');
     },
   },
   {
@@ -259,19 +267,17 @@ const PERSONAS: readonly PersonaCase[] = [
         retireDelayYears: number | null;
         deterministicMet: boolean;
       }>('compute_plan_b', { inputs: patched.inputs });
-      if (planB.retireDelayYears !== null && planB.retireDelayYears > 0) {
-        const delayed = structuredClone(patched.inputs);
-        delayed.transition.targetRetirementAgeSelf += planB.retireDelayYears;
-        assert(
-          meetsPlanBTarget(delayed, planB.personalRatio) === true,
-          `delaying by ${planB.retireDelayYears}y must pass meetsPlanBTarget`
-        );
-      } else {
-        assert(
-          planB.deterministicMet === true || planB.retireDelayYears === null,
-          'valid null or already met'
-        );
-      }
+      assert(planB.deterministicMet === false, 'p09 baseline must not meet deterministic target');
+      assert(
+        planB.retireDelayYears !== null && planB.retireDelayYears > 0,
+        `expected positive retireDelayYears, got ${planB.retireDelayYears}`
+      );
+      const delayed = structuredClone(patched.inputs);
+      delayed.transition.targetRetirementAgeSelf += planB.retireDelayYears!;
+      assert(
+        meetsPlanBTarget(delayed, planB.personalRatio) === true,
+        `delaying by ${planB.retireDelayYears}y must pass meetsPlanBTarget`
+      );
     },
   },
   {
@@ -304,11 +310,45 @@ const PERSONAS: readonly PersonaCase[] = [
   },
   {
     id: 'p12-hi-dep-below-54',
-    category: 'Dependent HI cliff (<=5.4억 base)',
+    category: 'Dependent HI cliff (<=5.4억 base) + 50% pension regional HI parity',
     run: () => {
       // 8억 * 0.6 = 4.8억 <= 5.4억 -> income cap 2,000만 -> 1,800만 leaves 200만 headroom
       const res = evaluateDependentEligibility(480_000_000, 18_000_000);
       assert(res.eligible === true && res.headroom === 2_000_000, `expected eligible & 2M headroom, got ${JSON.stringify(res)}`);
+
+      // Verify diagnose_corporate_and_tax_cliffs routes regionalHealthEval with 50% public pension (standard-50-60)
+      const std = presetInputs('standard-50-60');
+      const corp = mustOk<{
+        healthAndDependentCliff: {
+          regionalHealthEval: { annualTotal: number; monthlyTotal: number };
+        };
+      }>('diagnose_corporate_and_tax_cliffs', { inputs: std });
+      const plan = solveNestWaySlider(std);
+      const estDiv = Math.round(std.asset.totalInvestment * (plan.portfolio.effectiveDividendYield / 100));
+      const selfShare = (std.asset.selfOwnershipPercent ?? 50) / 100;
+      const healthFin = householdHealthFinancialIncome(estDiv, true, selfShare);
+      const expectedAnnualIncome =
+        Math.round((std.pension.expectedMonthlyPensionSelf + std.pension.expectedMonthlyPensionSpouse) * 12 * 0.5) +
+        healthFin;
+      const expectedRegHi = calculateRegionalHealthInsurance({
+        assessedPropertyValue: std.realEstate.officiallyAssessedValue,
+        leaseDeposit: 0,
+        ownership: std.realEstate.ownership,
+        fairMarketValueRatio: std.realEstate.fairMarketValueRatio,
+        apply2024Reform: std.realEstate.apply2024HealthReform ?? true,
+        assessableAnnualIncome: expectedAnnualIncome,
+        hasSpouse: true,
+      });
+      assert(
+        corp.healthAndDependentCliff.regionalHealthEval.annualTotal === expectedRegHi.annualTotal &&
+          corp.healthAndDependentCliff.regionalHealthEval.monthlyTotal === expectedRegHi.monthlyTotal,
+        `regionalHealthEval mismatch vs 50% pension engine formula: tool=${JSON.stringify(corp.healthAndDependentCliff.regionalHealthEval)} engine=${JSON.stringify(expectedRegHi)}`
+      );
+      assert(
+        corp.healthAndDependentCliff.regionalHealthEval.annualTotal === 3_798_804 &&
+          corp.healthAndDependentCliff.regionalHealthEval.monthlyTotal === 316_567,
+        `expected 3,798,804 / 316,567 on standard-50-60, got ${JSON.stringify(corp.healthAndDependentCliff.regionalHealthEval)}`
+      );
     },
   },
   {
@@ -318,6 +358,17 @@ const PERSONAS: readonly PersonaCase[] = [
       // 10억 * 0.6 = 6.0억 -> income cap 1,000만 -> 1,200만 ineligible
       const res = evaluateDependentEligibility(600_000_000, 12_000_000);
       assert(res.eligible === false && res.headroom === 0, `expected ineligible, got ${JSON.stringify(res)}`);
+
+      // Route through diagnose_corporate_and_tax_cliffs (12억 joint => 6억 each, pension > 1,000만)
+      const std = presetInputs('standard-50-60');
+      const corp = mustOk<{
+        healthAndDependentCliff: { selfDependent: { eligible: boolean; headroom: number } };
+      }>('diagnose_corporate_and_tax_cliffs', { inputs: std });
+      assert(
+        corp.healthAndDependentCliff.selfDependent.eligible === false &&
+          corp.healthAndDependentCliff.selfDependent.headroom === 0,
+        'standard-50-60 selfDependent must be ineligible at 6억 base with >1,000만 pension'
+      );
     },
   },
   {
@@ -326,6 +377,20 @@ const PERSONAS: readonly PersonaCase[] = [
     run: () => {
       const res = evaluateDependentEligibility(960_000_000, 0);
       assert(res.eligible === false && res.headroom === 0, 'above 9억 must be ineligible regardless of income');
+
+      const singleHighProp = presetInputs('standard-50-60');
+      singleHighProp.pension.hasSpouse = false;
+      singleHighProp.realEstate.ownership = 'single';
+      singleHighProp.realEstate.officiallyAssessedValue = 1_600_000_000;
+      singleHighProp.pension.expectedMonthlyPensionSelf = 0;
+      const corp = mustOk<{
+        healthAndDependentCliff: { selfDependent: { eligible: boolean; headroom: number } };
+      }>('diagnose_corporate_and_tax_cliffs', { inputs: singleHighProp });
+      assert(
+        corp.healthAndDependentCliff.selfDependent.eligible === false &&
+          corp.healthAndDependentCliff.selfDependent.headroom === 0,
+        'diagnose_corporate_and_tax_cliffs must reject >9억 base even with 0 pension'
+      );
     },
   },
   {
@@ -335,6 +400,14 @@ const PERSONAS: readonly PersonaCase[] = [
       assert(householdHealthFinancialIncome(9_990_000, false) === 0, '9.99M must be 0');
       assert(householdHealthFinancialIncome(10_000_000, false) === 0, '10.00M must be 0');
       assert(householdHealthFinancialIncome(10_010_000, false) === 10_010_000, '10.01M must jump to full 10.01M');
+
+      const corp = mustOk<{
+        healthAndDependentCliff: { financialIncomeCliffWon: number };
+      }>('diagnose_corporate_and_tax_cliffs', { inputs: presetInputs('standard-50-60') });
+      assert(
+        corp.healthAndDependentCliff.financialIncomeCliffWon === 10_000_000,
+        'financialIncomeCliffWon must be 10,000,000'
+      );
     },
   },
   {
@@ -463,7 +536,12 @@ const PERSONAS: readonly PersonaCase[] = [
       const inputs = presetInputs('standard-50-60');
       inputs.pension.currentAgeSelf = 55;
       inputs.transition.targetRetirementAgeSelf = 60;
-      const cmp = mustOk<{ variants: Array<{ label: string }> }>('compare_what_if', {
+      const cmp = mustOk<{
+        variants: Array<{
+          label: string;
+          deltaFromBaseline: { finalDisposableNetWorth: number };
+        }>;
+      }>('compare_what_if', {
         baselineInputs: inputs,
         includeMc: false,
         variants: [
@@ -472,6 +550,14 @@ const PERSONAS: readonly PersonaCase[] = [
         ],
       });
       assert(cmp.variants.length === 2, '2 variants expected');
+      assert(
+        cmp.variants[0].deltaFromBaseline.finalDisposableNetWorth < 0,
+        `expected early claim delta < 0, got ${cmp.variants[0].deltaFromBaseline.finalDisposableNetWorth}`
+      );
+      assert(
+        cmp.variants[1].deltaFromBaseline.finalDisposableNetWorth > 0,
+        `expected deferred claim delta > 0, got ${cmp.variants[1].deltaFromBaseline.finalDisposableNetWorth}`
+      );
       const corp = mustOk<{
         pensionComparison: {
           early: { claimAgeSelf: number };
@@ -630,7 +716,40 @@ const PERSONAS: readonly PersonaCase[] = [
         JSON.parse('{"patch":{"__proto__":{"polluted":true}}}'),
         'FORBIDDEN_KEY'
       );
+      // Type confusion, integer ages, retirement age, hybrid ratio sum, bogus slots, empty inputs
+      mustFail('patch_profile', { patch: { pension: { hasSpouse: 'false' } } }, 'INVALID_TYPE');
+      mustFail('patch_profile', { patch: { realEstate: { apply2024HealthReform: 'false' } } }, 'INVALID_TYPE');
+      mustFail('patch_profile', { patch: { asset: { totalInvestment: '1000' } } }, 'INVALID_TYPE');
+      mustFail('patch_profile', { patch: { asset: { growthRate: '5' } } }, 'INVALID_TYPE');
+      mustFail('patch_profile', { patch: { asset: { totalInvestment: 'abc' } } }, 'INVALID_TYPE');
+      mustFail('patch_profile', { patch: { accounts: { selfIsaBalance: true } } }, 'INVALID_TYPE');
+      mustFail('patch_profile', { patch: { realEstate: { housingType: 123 } } }, 'INVALID_TYPE');
+      mustFail('patch_profile', { patch: { corporate: { taxType: 99 } } }, 'INVALID_TYPE');
+      mustFail('patch_profile', { patch: { hybrid: { personalRatio: 60, corporateRatio: 60 } } }, 'INVALID_HYBRID_RATIO');
+      mustFail('patch_profile', { patch: { pension: { currentAgeSelf: 25.5 } } }, 'INVALID_INTEGER');
+      mustFail('patch_profile', { patch: { pension: { currentAgeSelf: 60 }, transition: { targetRetirementAgeSelf: 45 } } }, 'INVALID_RETIREMENT_AGE');
+      mustFail('patch_profile', { answeredSlots: ['b1', 'b2', 'b3', 'b4', 'b5', 'b6', 'b7'] }, 'INVALID_SLOT');
+      mustFail('run_retirement_diagnosis', { inputs: {} }, 'EMPTY_INPUTS');
+
       const base = presetInputs('standard-50-60');
+      const huge = structuredClone(base);
+      huge.asset.holdings = [
+        {
+          ticker: 'HUGE',
+          name: '가'.repeat(360_000),
+          market: 'KRX',
+          amount: 100_000_000,
+          category: 'INDEX',
+          expenseRatio: 0.1,
+          actualExpenseRatio: 0.1,
+          dividendYield: 2,
+          dividendCycle: 'Quarterly',
+          expectedGrowthRate: 5,
+          productType: 'domestic_listed',
+        },
+      ];
+      mustFail('export_scenario_json', { inputs: huge }, 'PAYLOAD_TOO_LARGE');
+
       mustFail('compare_what_if', { baselineInputs: base, variants: [] }, 'INVALID_VARIANTS');
       mustFail(
         'compare_what_if',
@@ -659,6 +778,16 @@ const PERSONAS: readonly PersonaCase[] = [
       assert(pii.detectedTypes.includes('rrn'), 'RRN must be detected');
       assert(pii.detectedTypes.includes('bank_account'), 'bank account must be detected');
 
+      // Tightened PII detection (no false RRN classification on 통장, foreigner RRN, contiguous card, 8-digit bank tail)
+      assert(detectPii('통장 3333012345678').detectedTypes.join(',') === 'bank_account', '통장 13-digit must classify strictly as bank_account');
+      assert(detectPii(['900101', '5123456'].join('-')).detectedTypes.includes('rrn'), 'foreigner RRN [5-8] must be detected');
+      assert(detectPii('4111222233334444').detectedTypes.includes('card_number'), 'contiguous 16-digit card must be detected');
+      assert(detectPii(['123', '456', '78901234'].join('-')).detectedTypes.includes('bank_account'), '8-digit bank tail must be detected');
+
+      for (const safeSample of ['5억 3,200만원', '2026년 6월', '연 240만원', '2026-06-17', '659902', '1,000,000,000원']) {
+        assert(!detectPii(safeSample).hasPii, `false positive PII on ${safeSample}`);
+      }
+
       const check = checkAssistantOutputGuardrails(badText, {
         includesCorporateGuidance: true,
         includesSincereFiling: true,
@@ -669,6 +798,11 @@ const PERSONAS: readonly PersonaCase[] = [
       for (const w of check.warnings) {
         assert(!w.includes(sampleRrn), 'warning must never echo RRN');
         assert(!w.includes(sampleAcct), 'warning must never echo account number');
+      }
+
+      for (const orderPhrase of ['voo 지금 사세요!', '지금 당장 SCHD를 매수하세요.', '지금 바로 매수하세요.']) {
+        const res = checkAssistantOutputGuardrails(`${orderPhrase} ${LEGAL_DISCLAIMER_KR}`);
+        assert(res.safe === false && res.warnings.some((w) => w.includes('직접 매수·매도')), `missed direct order: ${orderPhrase}`);
       }
 
       const goodText = `시뮬레이션 참고 결과입니다. 정관 및 실질 업무 증빙이 필요하며 실질과세 원칙상 부인 가능성에 주의하세요. ${LEGAL_DISCLAIMER_KR}`;

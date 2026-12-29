@@ -234,74 +234,93 @@ export class ValidationError extends Error {
   }
 }
 
+type ExpectedScalarType = 'number' | 'boolean' | 'string' | 'number[]';
+
+function collectScalarTypes(
+  obj: Record<string, unknown>,
+  out: Record<string, ExpectedScalarType>
+): void {
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined || v === null) continue;
+    if (Array.isArray(v)) {
+      if (k === 'returnPathPct') {
+        out[k] = 'number[]';
+      }
+      continue;
+    }
+    const t = typeof v;
+    if (t === 'number' || t === 'boolean' || t === 'string') {
+      out[k] = t;
+    } else if (t === 'object') {
+      collectScalarTypes(v as Record<string, unknown>, out);
+    }
+  }
+}
+
+const EXPECTED_FIELD_TYPES: Record<string, ExpectedScalarType> = {};
+collectScalarTypes(
+  DEFAULT_SIMULATION_INPUTS as unknown as Record<string, unknown>,
+  EXPECTED_FIELD_TYPES
+);
+collectScalarTypes(
+  DEFAULT_ACTIVE_SENIOR_CONFIG as unknown as Record<string, unknown>,
+  EXPECTED_FIELD_TYPES
+);
+// Optional fields and array-item fields not present as scalars on DEFAULT_SIMULATION_INPUTS
+Object.assign(EXPECTED_FIELD_TYPES, {
+  returnShiftPct: 'number',
+  returnPathPct: 'number[]',
+  injectionTiming: 'string',
+  serviceYears: 'number',
+  spouseServiceYears: 'number',
+  // EtfHolding fields
+  ticker: 'string',
+  name: 'string',
+  market: 'string',
+  amount: 'number',
+  ratio: 'number',
+  category: 'string',
+  expenseRatio: 'number',
+  actualExpenseRatio: 'number',
+  dividendYield: 'number',
+  dividendCycle: 'string',
+  expectedGrowthRate: 'number',
+  productType: 'string',
+  taxStandardRatio: 'number',
+  // LumpSumCashflowEvent fields
+  id: 'string',
+  ageSelf: 'number',
+  type: 'string',
+  label: 'string',
+} satisfies Record<string, ExpectedScalarType>);
+
 function assertFiniteNumber(val: unknown, fieldPath: string): number {
-  if (typeof val !== 'number' || !Number.isFinite(val)) {
+  if (typeof val !== 'number') {
+    throw new ValidationError('INVALID_TYPE', `${fieldPath}: 숫자여야 합니다.`);
+  }
+  if (!Number.isFinite(val)) {
     throw new ValidationError('INVALID_NUMBER', `${fieldPath}: 유한한 숫자여야 합니다.`);
   }
   return val;
 }
 
+const SECONDARY_AGE_FIELDS: ReadonlySet<string> = new Set([
+  'downsizingAge',
+  'housingPensionStartAge',
+  'ageSelf',
+  'activeAgeEnd',
+  'stableAgeEnd',
+]);
+
 function validateScalarField(key: string, val: unknown, path: string): void {
   if (val === undefined) return;
 
-  if (key === 'executiveCount') {
-    const n = assertFiniteNumber(val, path);
-    if (n !== 1 && n !== 2) {
-      throw new ValidationError('INVALID_ENUM', `${path}: 임원 수는 1 또는 2만 허용됩니다.`);
-    }
-    return;
+  const expectedType = EXPECTED_FIELD_TYPES[key];
+  if (!expectedType) {
+    throw new ValidationError('INVALID_TYPE', `${path}: 스키마에 정의되지 않은 필드입니다.`);
   }
 
-  if (AGE_FIELDS.has(key)) {
-    const n = assertFiniteNumber(val, path);
-    if (n < 20 || n > 99) {
-      throw new ValidationError('AGE_OUT_OF_RANGE', `${path}: 연령은 20~99세 범위여야 합니다.`);
-    }
-    return;
-  }
-
-  if (key === 'downsizingAge' || key === 'housingPensionStartAge' || key === 'ageSelf' || key === 'activeAgeEnd' || key === 'stableAgeEnd') {
-    const n = assertFiniteNumber(val, path);
-    if (n < 20 || n > 100) {
-      throw new ValidationError('AGE_OUT_OF_RANGE', `${path}: 연령은 20~100세 범위여야 합니다.`);
-    }
-    return;
-  }
-
-  if (key === 'initialUnrealizedGainPercent') {
-    const n = assertFiniteNumber(val, path);
-    if (n < 0 || n > 90) {
-      throw new ValidationError(
-        'OUT_OF_RANGE',
-        `${path}: 미실현 평가차익 비중은 0~90% 범위여야 합니다.`
-      );
-    }
-    return;
-  }
-
-  if (key === 'taxStandardRatio') {
-    const n = assertFiniteNumber(val, path);
-    if (n < 0 || n > 1) {
-      throw new ValidationError(
-        'OUT_OF_RANGE',
-        `${path}: 과세표준비율은 0~1 범위여야 합니다.`
-      );
-    }
-    return;
-  }
-
-  if (PERCENT_100_FIELDS.has(key)) {
-    const n = assertFiniteNumber(val, path);
-    if (n < 0 || n > 100) {
-      throw new ValidationError(
-        'OUT_OF_RANGE',
-        `${path}: 비율은 0~100 범위여야 합니다.`
-      );
-    }
-    return;
-  }
-
-  if (key === 'returnPathPct') {
+  if (expectedType === 'number[]') {
     if (!Array.isArray(val)) {
       throw new ValidationError('INVALID_TYPE', `${path}: 배열이어야 합니다.`);
     }
@@ -311,18 +330,17 @@ function validateScalarField(key: string, val: unknown, path: string): void {
     return;
   }
 
-  if (typeof val === 'number') {
-    assertFiniteNumber(val, path);
-    if (!SIGNED_NUMERIC_FIELDS.has(key) && val < 0) {
-      throw new ValidationError(
-        'NEGATIVE_VALUE',
-        `${path}: 음수 값은 허용되지 않습니다 (${val}).`
-      );
+  if (expectedType === 'boolean') {
+    if (typeof val !== 'boolean') {
+      throw new ValidationError('INVALID_TYPE', `${path}: 불리언(true/false)이어야 합니다.`);
     }
     return;
   }
 
-  if (typeof val === 'string') {
+  if (expectedType === 'string') {
+    if (typeof val !== 'string') {
+      throw new ValidationError('INVALID_TYPE', `${path}: 문자열이어야 합니다.`);
+    }
     const allowed = ENUM_SETS[key];
     if (allowed && !allowed.has(val)) {
       throw new ValidationError(
@@ -333,11 +351,72 @@ function validateScalarField(key: string, val: unknown, path: string): void {
     return;
   }
 
-  if (typeof val === 'boolean') {
+  // expectedType === 'number'
+  const n = assertFiniteNumber(val, path);
+
+  if (key === 'executiveCount') {
+    if (n !== 1 && n !== 2) {
+      throw new ValidationError('INVALID_ENUM', `${path}: 임원 수는 1 또는 2만 허용됩니다.`);
+    }
     return;
   }
 
-  throw new ValidationError('INVALID_TYPE', `${path}: 지원되지 않는 값 형식입니다.`);
+  if (AGE_FIELDS.has(key)) {
+    if (!Number.isInteger(n)) {
+      throw new ValidationError('INVALID_INTEGER', `${path}: 연령은 정수여야 합니다.`);
+    }
+    if (n < 20 || n > 99) {
+      throw new ValidationError('AGE_OUT_OF_RANGE', `${path}: 연령은 20~99세 범위여야 합니다.`);
+    }
+    return;
+  }
+
+  if (SECONDARY_AGE_FIELDS.has(key)) {
+    if (!Number.isInteger(n)) {
+      throw new ValidationError('INVALID_INTEGER', `${path}: 연령은 정수여야 합니다.`);
+    }
+    if (n < 20 || n > 100) {
+      throw new ValidationError('AGE_OUT_OF_RANGE', `${path}: 연령은 20~100세 범위여야 합니다.`);
+    }
+    return;
+  }
+
+  if (key === 'initialUnrealizedGainPercent') {
+    if (n < 0 || n > 90) {
+      throw new ValidationError(
+        'OUT_OF_RANGE',
+        `${path}: 미실현 평가차익 비중은 0~90% 범위여야 합니다.`
+      );
+    }
+    return;
+  }
+
+  if (key === 'taxStandardRatio') {
+    if (n < 0 || n > 1) {
+      throw new ValidationError(
+        'OUT_OF_RANGE',
+        `${path}: 과세표준비율은 0~1 범위여야 합니다.`
+      );
+    }
+    return;
+  }
+
+  if (PERCENT_100_FIELDS.has(key)) {
+    if (n < 0 || n > 100) {
+      throw new ValidationError(
+        'OUT_OF_RANGE',
+        `${path}: 비율은 0~100 범위여야 합니다.`
+      );
+    }
+    return;
+  }
+
+  if (!SIGNED_NUMERIC_FIELDS.has(key) && n < 0) {
+    throw new ValidationError(
+      'NEGATIVE_VALUE',
+      `${path}: 음수 값은 허용되지 않습니다 (${n}).`
+    );
+  }
 }
 
 function validateHolding(item: unknown, path: string): EtfHolding {
@@ -439,6 +518,12 @@ export function validateSimulationInputs(raw: unknown): SimulationInputs {
   }
   if (!isPlainObject(raw)) {
     throw new ValidationError('INVALID_INPUTS', 'inputs는 객체 형식이어야 합니다.');
+  }
+  if (Object.keys(raw).filter((k) => raw[k] !== undefined).length === 0) {
+    throw new ValidationError(
+      'EMPTY_INPUTS',
+      'inputs는 최소 1개 이상의 유효한 섹션을 포함해야 합니다.'
+    );
   }
   const merged = validateAndMergePatch(DEFAULT_SIMULATION_INPUTS, raw);
   return merged.inputs;
@@ -596,10 +681,24 @@ export function validateAndMergePatch(
 
   normalized = cleanSpouseFields(normalized, warnings);
 
+  if (normalized.transition.targetRetirementAgeSelf < normalized.pension.currentAgeSelf) {
+    throw new ValidationError(
+      'INVALID_RETIREMENT_AGE',
+      `transition.targetRetirementAgeSelf(${normalized.transition.targetRetirementAgeSelf})는 pension.currentAgeSelf(${normalized.pension.currentAgeSelf}) 이상이어야 합니다.`
+    );
+  }
+
   // Guard hybrid ratio consistency when manually specified
   if (isPlainObject(patch.hybrid)) {
     const h = patch.hybrid;
-    if (typeof h.personalRatio === 'number' && typeof h.corporateRatio !== 'number') {
+    if (typeof h.personalRatio === 'number' && typeof h.corporateRatio === 'number') {
+      if (Math.abs(h.personalRatio + h.corporateRatio - 100) > 1e-6) {
+        throw new ValidationError(
+          'INVALID_HYBRID_RATIO',
+          `hybrid.personalRatio(${h.personalRatio}) + hybrid.corporateRatio(${h.corporateRatio})는 100이어야 합니다.`
+        );
+      }
+    } else if (typeof h.personalRatio === 'number' && typeof h.corporateRatio !== 'number') {
       normalized.hybrid.corporateRatio = Math.max(0, 100 - h.personalRatio);
     } else if (typeof h.corporateRatio === 'number' && typeof h.personalRatio !== 'number') {
       normalized.hybrid.personalRatio = Math.max(0, 100 - h.corporateRatio);

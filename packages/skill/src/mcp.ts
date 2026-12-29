@@ -52,7 +52,15 @@ function handleLine(rawLine: string): void {
 
   const req = msg as JsonRpcRequest;
   const hasId = Object.prototype.hasOwnProperty.call(msg, 'id');
-  const id = hasId ? (req.id as string | number | null) : null;
+  const hasValidId =
+    hasId &&
+    (typeof req.id === 'string' || (typeof req.id === 'number' && Number.isFinite(req.id)));
+
+  if (hasId && !hasValidId) {
+    sendError(null, -32600, 'Invalid Request');
+    return;
+  }
+  const id = hasValidId ? (req.id as string | number) : null;
 
   if (req.jsonrpc !== '2.0' || typeof req.method !== 'string') {
     if (hasId) {

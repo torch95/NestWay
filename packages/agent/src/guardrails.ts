@@ -55,11 +55,12 @@ export const PII_MINIMIZATION_WARNING_KR =
   '주민등록번호, 계좌번호, 카드번호, 휴대전화번호, 실명 등 민감 개인정보는 입력하지 마세요. 모든 시뮬레이션은 익명 금액·연령 정보만으로 수행됩니다.';
 
 // Regex patterns designed to avoid catastrophic backtracking.
-const RRN_PATTERN = /\b\d{6}-?[1-4]\d{6}\b/;
+const RRN_PATTERN = /\b\d{6}-?[1-8]\d{6}\b/;
 const MOBILE_PHONE_PATTERN = /\b01[016789][-\s]?\d{3,4}[-\s]?\d{4}\b/;
-const CARD_NUMBER_PATTERN = /\b(?:\d{4}[-\s]){3}\d{4}\b/;
-// Bank account patterns (Korean banks typically 10–14 digits with dashes, e.g., 110-123-456789, 1002-123-456789)
-const BANK_ACCOUNT_DASHED_PATTERN = /\b\d{2,4}-\d{2,6}-\d{4,7}(?:-\d{1,3})?\b/;
+const CARD_NUMBER_PATTERN =
+  /\b(?:\d{4}[-\s]){3}\d{4}\b|\b(?:4\d{15}|5[1-5]\d{14}|3[47]\d{13}|6011\d{12}|9\d{15})\b/;
+// Bank account patterns (Korean banks typically 10–14 digits with dashes, e.g., 110-123-456789, 123-456-78901234)
+const BANK_ACCOUNT_DASHED_PATTERN = /\b\d{2,4}-\d{2,6}-\d{4,8}(?:-\d{1,3})?\b/;
 const BANK_ACCOUNT_KEYWORD_PATTERN =
   /(?:계좌(?:번호)?|통장|입금계좌)\s*[:：]?\s*\d{10,16}\b/;
 
@@ -70,24 +71,31 @@ export function detectPii(text: string): PiiDetectionResult {
   if (!text) return { hasPii: false, detectedTypes: [] };
   const detectedTypes: PiiType[] = [];
 
-  if (RRN_PATTERN.test(text)) {
+  // Check keyword-tagged bank accounts first so 13-digit account numbers (e.g. "통장 3333012345678")
+  // are classified as bank_account rather than misclassified as RRN.
+  let remaining = text;
+  let hasBankAccount = false;
+  if (BANK_ACCOUNT_KEYWORD_PATTERN.test(remaining)) {
+    hasBankAccount = true;
+    remaining = remaining.replace(new RegExp(BANK_ACCOUNT_KEYWORD_PATTERN.source, 'g'), ' ');
+  }
+
+  if (RRN_PATTERN.test(remaining)) {
     detectedTypes.push('rrn');
   }
-  if (MOBILE_PHONE_PATTERN.test(text)) {
+  if (MOBILE_PHONE_PATTERN.test(remaining)) {
     detectedTypes.push('mobile_phone');
   }
-  if (CARD_NUMBER_PATTERN.test(text)) {
+  if (CARD_NUMBER_PATTERN.test(remaining)) {
     detectedTypes.push('card_number');
   }
+
   // Distinguish dashed bank account from RRN / mobile phone / card number by stripping those patterns first.
-  const withoutHigherPriority = text
+  const withoutHigherPriority = remaining
     .replace(new RegExp(RRN_PATTERN.source, 'g'), ' ')
     .replace(new RegExp(MOBILE_PHONE_PATTERN.source, 'g'), ' ')
     .replace(new RegExp(CARD_NUMBER_PATTERN.source, 'g'), ' ');
-  if (
-    BANK_ACCOUNT_DASHED_PATTERN.test(withoutHigherPriority) ||
-    BANK_ACCOUNT_KEYWORD_PATTERN.test(withoutHigherPriority)
-  ) {
+  if (hasBankAccount || BANK_ACCOUNT_DASHED_PATTERN.test(withoutHigherPriority)) {
     detectedTypes.push('bank_account');
   }
 
@@ -106,9 +114,10 @@ const TAX_EVASION_PROMISE_PATTERNS: readonly RegExp[] = [
 ];
 
 const DIRECT_TICKER_ORDER_PATTERNS: readonly RegExp[] = [
-  /\b[A-Z]{2,5}\b.{0,20}(?:지금\s*(?:사세요|사라|매수하세요|매도하세요|파세요|팔아라)|전량\s*(?:매수|매도)|몰빵|반드시\s*(?:사세요|매수|매도)|강력\s*(?:추천|매수|매도))/,
+  /\b[A-Za-z]{2,5}\b.{0,20}(?:지금\s*(?:사세요|사라|매수하세요|매도하세요|파세요|팔아라)|전량\s*(?:매수|매도)|몰빵|반드시\s*(?:사세요|매수|매도)|강력\s*(?:추천|매수|매도))/i,
   /\b\d{6}\b.{0,20}(?:지금\s*(?:사세요|사라|매수하세요|매도하세요|파세요|팔아라)|전량\s*(?:매수|매도)|반드시\s*(?:사세요|매수|매도))/,
-  /(?:지금\s*당장|무조건)\s*(?:매수|매도|진입|청산)(?:하세요|하십시오|하시기\s*바랍니다)/,
+  /(?:지금\s*(?:당장|바로)|무조건|반드시).{0,20}(?:\b[A-Za-z]{2,5}\b|\b\d{6}\b).{0,12}(?:매수|매도|사세요|파세요|진입|청산)/i,
+  /(?:지금\s*(?:당장|바로)|무조건)\s*(?:매수|매도|진입|청산)(?:하세요|하십시오|하시기\s*바랍니다)/,
 ];
 
 const DISCLAIMER_KEYWORDS: readonly string[] = [

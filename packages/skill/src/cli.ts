@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createInterface } from 'node:readline/promises';
+import { createInterface } from 'node:readline';
 import {
   type DeepPartial,
   LEGAL_DISCLAIMER_KR,
@@ -37,7 +37,7 @@ function printHelp(): void {
     '  nestway-cli --list-tools',
     '  nestway-cli --tool <name> [--args \'<json>\' | --args-file <path>]',
     '  nestway-cli --preset <id> [--json]',
-    '  nestway-cli --export [--preset <id> | --args-file <path>] [--out <path>]',
+    '  nestway-cli --export [--preset <id> | --args \'<json>\' | --args-file <path>] [--out <path>]',
     '  nestway-cli --json < input.json',
     '  nestway-cli --interactive',
     '',
@@ -178,7 +178,48 @@ function parseIntOrFallback(raw: string, fallback: number): number {
 async function runInteractive(): Promise<void> {
   process.stdout.write(`${PII_MINIMIZATION_WARNING_KR}\n\n`);
   process.stdout.write('NestWay v1.2.26 Tier 1 필수 7문항 대화형 진단을 시작합니다. (Enter = 기본값)\n\n');
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const lineQueue: string[] = [];
+  let stdinClosed = false;
+  let pendingResolve: ((line: string | null) => void) | null = null;
+
+  rl.on('line', (line) => {
+    if (pendingResolve) {
+      const resolveFn = pendingResolve;
+      pendingResolve = null;
+      resolveFn(line);
+    } else {
+      lineQueue.push(line);
+    }
+  });
+  rl.on('close', () => {
+    stdinClosed = true;
+    if (pendingResolve) {
+      const resolveFn = pendingResolve;
+      pendingResolve = null;
+      resolveFn(null);
+    }
+  });
+
+  const ask = async (prompt: string, options?: { optional?: boolean }): Promise<string> => {
+    process.stdout.write(prompt);
+    let line: string | null;
+    if (lineQueue.length > 0) {
+      line = lineQueue.shift()!;
+    } else if (stdinClosed) {
+      line = null;
+    } else {
+      line = await new Promise<string | null>((resolveFn) => {
+        pendingResolve = resolveFn;
+      });
+    }
+    if (line === null) {
+      if (options?.optional) return '';
+      throw new Error('입력이 조기 종료(EOF)되어 대화형 진단을 완료하지 못했습니다.');
+    }
+    return line;
+  };
+
   try {
     const patch: DeepPartial<SimulationInputs> = {
       pension: {},
@@ -191,29 +232,29 @@ async function runInteractive(): Promise<void> {
 
     // Q1
     process.stdout.write(`[Q1/7] ${TIER1_QUESTIONS[0].prompt}\n`);
-    const hasSpouseAns = (await rl.question('  배우자 유무 (y/n, 기본 y): ')).trim().toLowerCase();
+    const hasSpouseAns = (await ask('  배우자 유무 (y/n, 기본 y): ')).trim().toLowerCase();
     const hasSpouse = hasSpouseAns !== 'n' && hasSpouseAns !== 'no';
     patch.pension!.hasSpouse = hasSpouse;
-    patch.pension!.currentAgeSelf = parseIntOrFallback(await rl.question('  본인 현재 나이 (기본 50): '), 50);
+    patch.pension!.currentAgeSelf = parseIntOrFallback(await ask('  본인 현재 나이 (기본 50): '), 50);
     if (hasSpouse) {
-      patch.pension!.currentAgeSpouse = parseIntOrFallback(await rl.question('  배우자 현재 나이 (기본 48): '), 48);
+      patch.pension!.currentAgeSpouse = parseIntOrFallback(await ask('  배우자 현재 나이 (기본 48): '), 48);
     }
     patch.transition!.targetRetirementAgeSelf = parseIntOrFallback(
-      await rl.question('  은퇴 예정 나이 (기본 60): '),
+      await ask('  은퇴 예정 나이 (기본 60): '),
       60
     );
 
     // Q2
     process.stdout.write(`\n[Q2/7] ${TIER1_QUESTIONS[1].prompt}\n`);
     patch.cashflow!.targetNetMonthlyLivingExpense = parseManwon(
-      await rl.question('  은퇴 후 목표 순수 월생활비 (만 원 단위, 기본 500): '),
+      await ask('  은퇴 후 목표 순수 월생활비 (만 원 단위, 기본 500): '),
       5_000_000
     );
 
     // Q3
     process.stdout.write(`\n[Q3/7] ${TIER1_QUESTIONS[2].prompt}\n`);
     patch.asset!.totalInvestment = parseEok(
-      await rl.question('  일반 금융자산 총액 (억 원 단위, 기본 10): '),
+      await ask('  일반 금융자산 총액 (억 원 단위, 기본 10): '),
       1_000_000_000
     );
 
@@ -222,39 +263,39 @@ async function runInteractive(): Promise<void> {
     if (TIER1_QUESTIONS[3].caution) {
       process.stdout.write(`  ※ ${TIER1_QUESTIONS[3].caution}\n`);
     }
-    patch.accounts!.selfIsaBalance = parseEok(await rl.question('  본인 ISA 잔액 (억 원, 기본 0.5): '), 50_000_000);
+    patch.accounts!.selfIsaBalance = parseEok(await ask('  본인 ISA 잔액 (억 원, 기본 0.5): '), 50_000_000);
     patch.accounts!.selfPersonalPensionBalance = parseEok(
-      await rl.question('  본인 연금저축 잔액 (억 원, 기본 0.6): '),
+      await ask('  본인 연금저축 잔액 (억 원, 기본 0.6): '),
       60_000_000
     );
     patch.accounts!.selfRetirementPensionBalance = parseEok(
-      await rl.question('  본인 현재 IRP/DC 잔액 (억 원, 기본 1.0): '),
+      await ask('  본인 현재 IRP/DC 잔액 (억 원, 기본 1.0): '),
       100_000_000
     );
     patch.transition!.expectedSeverancePay = parseEok(
-      await rl.question('  은퇴일 추가 수령 예상 퇴직금 (억 원, 기본 0): '),
+      await ask('  은퇴일 추가 수령 예상 퇴직금 (억 원, 기본 0): '),
       0
     );
 
     // Q5
     process.stdout.write(`\n[Q5/7] ${TIER1_QUESTIONS[4].prompt}\n`);
     patch.transition!.preRetirementMonthlySavings = parseManwon(
-      await rl.question('  은퇴 전 월 저축액 (만 원 단위, 기본 500): '),
+      await ask('  은퇴 전 월 저축액 (만 원 단위, 기본 500): '),
       5_000_000
     );
 
     // Q6
     process.stdout.write(`\n[Q6/7] ${TIER1_QUESTIONS[5].prompt}\n`);
-    const htAns = (await rl.question('  거주 형태 (own/rent, 기본 own): ')).trim().toLowerCase();
+    const htAns = (await ask('  거주 형태 (own/rent, 기본 own): ')).trim().toLowerCase();
     const housingType = htAns === 'rent' ? 'rent' : 'own';
     patch.realEstate!.housingType = housingType;
     if (housingType === 'own') {
       patch.realEstate!.officiallyAssessedValue = parseEok(
-        await rl.question('  주택 공시가격 (억 원, 기본 12): '),
+        await ask('  주택 공시가격 (억 원, 기본 12): '),
         1_200_000_000
       );
       if (hasSpouse) {
-        const ownAns = (await rl.question('  명의 (joint/single, 기본 joint): ')).trim().toLowerCase();
+        const ownAns = (await ask('  명의 (joint/single, 기본 joint): ')).trim().toLowerCase();
         patch.realEstate!.ownership = ownAns === 'single' ? 'single' : 'joint';
       } else {
         patch.realEstate!.ownership = 'single';
@@ -262,11 +303,11 @@ async function runInteractive(): Promise<void> {
     } else {
       patch.realEstate!.officiallyAssessedValue = 0;
       patch.realEstate!.leaseDeposit = parseEok(
-        await rl.question('  전세보증금 (억 원, 기본 5): '),
+        await ask('  전세보증금 (억 원, 기본 5): '),
         500_000_000
       );
       patch.realEstate!.monthlyRent = parseManwon(
-        await rl.question('  월세 (만 원, 기본 0): '),
+        await ask('  월세 (만 원, 기본 0): '),
         0
       );
     }
@@ -274,12 +315,12 @@ async function runInteractive(): Promise<void> {
     // Q7
     process.stdout.write(`\n[Q7/7] ${TIER1_QUESTIONS[6].prompt}\n`);
     patch.pension!.expectedMonthlyPensionSelf = parseManwon(
-      await rl.question('  본인 예상 국민연금 월 수령액 (만 원, 기본 180): '),
+      await ask('  본인 예상 국민연금 월 수령액 (만 원, 기본 180): '),
       1_800_000
     );
     if (hasSpouse) {
       patch.pension!.expectedMonthlyPensionSpouse = parseManwon(
-        await rl.question('  배우자 예상 국민연금 월 수령액 (만 원, 기본 80): '),
+        await ask('  배우자 예상 국민연금 월 수령액 (만 원, 기본 80): '),
         800_000
       );
     }
@@ -296,7 +337,7 @@ async function runInteractive(): Promise<void> {
     process.stdout.write('\n');
     process.stdout.write(formatDiagnosisSummaryKr(diagRes.data as Record<string, unknown>));
 
-    const saveAns = (await rl.question('\n웹앱 호환 JSON 파일로 저장할까요? (y/N): ')).trim().toLowerCase();
+    const saveAns = (await ask('\n웹앱 호환 JSON 파일로 저장할까요? (y/N): ', { optional: true })).trim().toLowerCase();
     if (saveAns === 'y' || saveAns === 'yes') {
       const expRes = executeTool('export_scenario_json', { inputs });
       if (!expRes.ok) {
@@ -313,7 +354,15 @@ async function runInteractive(): Promise<void> {
 }
 
 async function resolveInputsFromFlags(flags: ParsedFlags): Promise<{ inputs: SimulationInputs; label?: string }> {
-  if (flags.preset) {
+  const sources = [
+    flags.preset !== undefined ? '--preset' : null,
+    flags.argsJson !== undefined ? '--args' : null,
+    flags.argsFile !== undefined ? '--args-file' : null,
+  ].filter((s): s is string => s !== null);
+  if (sources.length > 1) {
+    throw new Error(`Use only one of ${sources.join(', ')}, not multiple.`);
+  }
+  if (flags.preset !== undefined) {
     const preset = PRESET_SCENARIOS.find((p) => p.id === flags.preset);
     if (!preset) {
       throw new Error(
@@ -322,7 +371,10 @@ async function resolveInputsFromFlags(flags: ParsedFlags): Promise<{ inputs: Sim
     }
     return { inputs: preset.inputs, label: preset.label };
   }
-  if (flags.argsFile) {
+  if (flags.argsJson !== undefined) {
+    return { inputs: parseScenarioJson(flags.argsJson) };
+  }
+  if (flags.argsFile !== undefined) {
     const raw = readFileSync(flags.argsFile, 'utf8');
     return { inputs: parseScenarioJson(raw) };
   }

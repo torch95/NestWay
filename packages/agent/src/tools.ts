@@ -33,6 +33,7 @@ import {
   shouldShowPlanB,
   sincereFilingStatusLine,
   solveNestWaySlider,
+  solveSustainableMonthlyLiving,
   strategyCardPills,
   survivalAssumptionText,
 } from '@nestway/engine';
@@ -43,6 +44,7 @@ import {
   SINCERE_FILING_GUIDE_DATA,
 } from './guardrails';
 import {
+  TIER1_SLOTS,
   TIER2_BRANCH_LABELS,
   advanceInterviewState,
   createInterviewState,
@@ -338,11 +340,24 @@ function execPatchProfile(args: Record<string, unknown>) {
     }
   }
 
-  if (Array.isArray(args.answeredSlots) && args.answeredSlots.length > 0) {
-    const validSlots = args.answeredSlots.filter(
-      (s): s is Tier1Slot => typeof s === 'string'
-    );
-    state = advanceInterviewState(state, { type: 'answer_slots', slots: validSlots });
+  if (args.answeredSlots !== undefined) {
+    if (!Array.isArray(args.answeredSlots)) {
+      throw new ValidationError('INVALID_SLOT', 'answeredSlots는 문자열 배열이어야 합니다.');
+    }
+    const allowedSlots = new Set<string>(TIER1_SLOTS);
+    const validSlots: Tier1Slot[] = [];
+    for (const s of args.answeredSlots) {
+      if (typeof s !== 'string' || !allowedSlots.has(s)) {
+        throw new ValidationError(
+          'INVALID_SLOT',
+          `알 수 없는 Tier 1 슬롯 "${String(s)}" 입니다. 허용: ${TIER1_SLOTS.join(', ')}`
+        );
+      }
+      validSlots.push(s as Tier1Slot);
+    }
+    if (validSlots.length > 0) {
+      state = advanceInterviewState(state, { type: 'answer_slots', slots: validSlots });
+    }
   }
 
   if (typeof args.activeBranch === 'string') {
@@ -531,12 +546,25 @@ function execComputePlanB(args: Record<string, unknown>) {
   }
 
   const levers = computePlanBLevers(inputs, personalRatio);
-  const activeCard = pickActiveCard(plan);
+  const roundedRatio = Math.round(personalRatio);
+  const monthlyBuffer =
+    roundedRatio === plan.activeLedger.personalRatio
+      ? pickActiveCard(plan).monthlyBuffer
+      : roundedRatio === 100
+        ? plan.cards.personal.monthlyBuffer
+        : roundedRatio === 0
+          ? plan.cards.corporate.monthlyBuffer
+          : roundedRatio === plan.cards.hybrid.personalRatio
+            ? plan.cards.hybrid.monthlyBuffer
+            : solveSustainableMonthlyLiving(inputs, roundedRatio, undefined, 12) -
+              inputs.cashflow.targetNetMonthlyLivingExpense;
   const band = evaluateSensitivityBand(inputs, personalRatio, 100);
-  const needsPlanB = shouldShowPlanB(band.survivalProbabilityPercent, activeCard.monthlyBuffer);
+  const needsPlanB = shouldShowPlanB(band.survivalProbabilityPercent, monthlyBuffer);
 
   return {
     personalRatio,
+    monthlyBuffer,
+    monthlyBufferFormatted: formatKRW(monthlyBuffer),
     shouldShowPlanB: needsPlanB,
     survivalProbabilityPercent: band.survivalProbabilityPercent,
     deterministicMet: levers.deterministicMet,
@@ -626,6 +654,14 @@ function execCompareWhatIf(args: Record<string, unknown>) {
         : baseline.depletionAgeSelf !== null && metrics.depletionAgeSelf !== null
           ? metrics.depletionAgeSelf - baseline.depletionAgeSelf
           : null;
+    const depletionTransition: 'none' | 'rescued' | 'new_depletion' | 'shifted' =
+      baseline.depletionAgeSelf === null && metrics.depletionAgeSelf === null
+        ? 'none'
+        : baseline.depletionAgeSelf !== null && metrics.depletionAgeSelf === null
+          ? 'rescued'
+          : baseline.depletionAgeSelf === null && metrics.depletionAgeSelf !== null
+            ? 'new_depletion'
+            : 'shifted';
 
     return {
       label,
@@ -652,6 +688,7 @@ function execCompareWhatIf(args: Record<string, unknown>) {
             }
           : {}),
         depletionAgeChange,
+        depletionTransition,
       },
     };
   });
@@ -739,7 +776,7 @@ function execDiagnoseCorporateAndTaxCliffs(args: Record<string, unknown>) {
     ownership: inputs.realEstate.ownership,
     fairMarketValueRatio: inputs.realEstate.fairMarketValueRatio,
     apply2024Reform: inputs.realEstate.apply2024HealthReform ?? true,
-    assessableAnnualIncome: selfPubPension + spousePubPension + healthFinIncome,
+    assessableAnnualIncome: Math.round((selfPubPension + spousePubPension) * 0.5) + healthFinIncome,
     hasSpouse,
   });
 
