@@ -14,7 +14,10 @@
     "strict": true,
     "noUnusedLocals": false,
     "noUnusedParameters": false,
-    "noFallthroughCasesInSwitch": true
+    "noFallthroughCasesInSwitch": true,
+    "paths": {
+      "@nestway/engine": ["./packages/engine/src/index.ts"]
+    }
   },
-  "include": ["src", "test"]
+  "include": ["packages/engine/src", "apps/web/src", "test"]
 }

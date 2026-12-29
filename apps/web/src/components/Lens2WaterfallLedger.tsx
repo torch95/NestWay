@@ -1,13 +1,13 @@
 import React, { useState } from 'react';
 import { chartHeightFor, useChartWidth } from './useChartWidth';
 import { CORP_TAX_PCT, ISA_SEPARATE_TAX_PCT } from './ControlDock';
-import { formatDdayAmount } from './planVerdict';
+import { formatDdayAmount } from '@nestway/engine';
 import {
   formatKRW,
   getNationalPensionRateTotal,
   type CanonicalYearRow,
   type OptimizationMasterPlan,
-} from '../engine';
+} from '@nestway/engine';
 
 export interface Lens2WaterfallLedgerProps {
   plan: OptimizationMasterPlan;

@@ -7,19 +7,19 @@ import {
   rebalanceHoldingsToTotal,
   scalePresetToTotal,
   type EtfCatalogRow,
-} from '../src/engine/portfolioPresets';
+} from '@nestway/engine';
 import {
   DEFAULT_SIMULATION_INPUTS,
   PRESET_SCENARIOS,
   STARTER_ETF_HOLDINGS,
   STARTER_SHELTERED_ETF_HOLDINGS,
-} from '../src/engine/presets';
+} from '@nestway/engine';
 import {
   calculateCurrentShelteredTotal,
   evaluateHoldingsList,
   evaluatePortfolio,
   evaluateShelteredPortfolio,
-} from '../src/engine/pensionAndEtf';
+} from '@nestway/engine';
 
 let n = 0;
 function check(cond: boolean, msg: string): void {

@@ -1,6 +1,6 @@
 import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import { evaluateSensitivityBand, formatKRW, type OptimizationMasterPlan } from '../engine';
-import { classifyPlanVerdict, pickActiveCard, survivalAssumptionText } from './planVerdict';
+import { evaluateSensitivityBand, formatKRW, type OptimizationMasterPlan } from '@nestway/engine';
+import { classifyPlanVerdict, pickActiveCard, survivalAssumptionText } from '@nestway/engine';
 
 /** U6: 위저드 푸터 라이브 결과 칩 — 입력이 결과를 어떻게 바꾸는지 즉시 보여준다 (판정 함수는 U3 재사용). */
 export const WizardLiveChip: React.FC<{ plan: OptimizationMasterPlan }> = ({ plan }) => {

@@ -1,9 +1,9 @@
-import { PRESET_SCENARIOS, defineInputs } from '../src/engine/presets';
-import { solveOptimizationMasterPlan } from '../src/engine/optimizer';
-import type { CanonicalYearRow } from '../src/engine';
-import { outsideCost } from '../src/components/Lens2WaterfallLedger';
-import { CHART_FALLBACK_WIDTH, chartHeightFor } from '../src/components/useChartWidth';
-import { resolveCurveTap } from '../src/components/Lens1AllocationTrack';
+import { PRESET_SCENARIOS, defineInputs } from '@nestway/engine';
+import { solveOptimizationMasterPlan } from '@nestway/engine';
+import type { CanonicalYearRow } from '@nestway/engine';
+import { outsideCost } from '../apps/web/src/components/Lens2WaterfallLedger';
+import { CHART_FALLBACK_WIDTH, chartHeightFor } from '../apps/web/src/components/useChartWidth';
+import { resolveCurveTap } from '../apps/web/src/components/Lens1AllocationTrack';
 import {
   PLAN_B_MAX_DELAY_YEARS,
   VERDICT_SURVIVAL_MIN_PCT,
@@ -19,8 +19,8 @@ import {
   shouldShowPlanB,
   strategyCardPills,
   survivalAssumptionText,
-} from '../src/components/planVerdict';
-import { evaluateSensitivityBand } from '../src/engine/sensitivityBand';
+} from '@nestway/engine';
+import { evaluateSensitivityBand } from '@nestway/engine';
 
 declare function require(id: string): {
   existsSync(p: string): boolean;
@@ -111,12 +111,12 @@ for (const preset of PRESET_SCENARIOS) {
 // 2. Static Security & Structural Integrity Audit
 const fs = require('fs');
 check(
-  !fs.existsSync('src/components/PasscodeGateModal.tsx'),
+  !fs.existsSync('apps/web/src/components/PasscodeGateModal.tsx'),
   'PasscodeGateModal.tsx must be deleted (stateless client-only architecture)',
 );
 
 // Ensure all core components exist and are wired in App.tsx (2-mode: wizard | guide) + local Export/Import
-const appSrc = fs.readFileSync('src/App.tsx', 'utf-8');
+const appSrc = fs.readFileSync('apps/web/src/App.tsx', 'utf-8');
 const requiredAppImports = [
   'InputWizard',
   'ActionGuideView',
@@ -142,8 +142,8 @@ check(
 );
 
 // 3. Verify Draft-Buffered Numeric Input Logic (prevents mid-typing clamping to 30 or 8)
-import { amountReadout, resolveNumericDraft } from '../src/components/ControlDock';
-import { presetDisplayLabel } from '../src/components/InputWizard';
+import { amountReadout, resolveNumericDraft } from '../apps/web/src/components/ControlDock';
+import { presetDisplayLabel } from '../apps/web/src/components/InputWizard';
 
 // Case A: Typing "53" into Retirement Age (min=50, max=85)
 const step1 = resolveNumericDraft('5', { min: 50, max: 85, fallback: 50, commit: false });
@@ -192,9 +192,9 @@ check(
 );
 
 // 4. Verify Scenario Preset Button Minimization & Hover Popup Containment
-const controlDockSrc = fs.readFileSync('src/components/ControlDock.tsx', 'utf-8');
-const precisionTunersSrc = fs.readFileSync('src/components/PrecisionTuners.tsx', 'utf-8');
-const stylesSrc = fs.readFileSync('src/styles.css', 'utf-8');
+const controlDockSrc = fs.readFileSync('apps/web/src/components/ControlDock.tsx', 'utf-8');
+const precisionTunersSrc = fs.readFileSync('apps/web/src/components/PrecisionTuners.tsx', 'utf-8');
+const stylesSrc = fs.readFileSync('apps/web/src/styles.css', 'utf-8');
 
 check(
   controlDockSrc.includes('NumericInput') && !controlDockSrc.includes('export const ControlDock:'),
@@ -210,8 +210,8 @@ check(
 );
 
 // 5. Verify SVG Chart Y-Axis Left Padding (padL >= 100) to prevent multi-digit 억/만 label clipping
-const lens1Src = fs.readFileSync('src/components/Lens1AllocationTrack.tsx', 'utf-8');
-const lens2Src = fs.readFileSync('src/components/Lens2WaterfallLedger.tsx', 'utf-8');
+const lens1Src = fs.readFileSync('apps/web/src/components/Lens1AllocationTrack.tsx', 'utf-8');
+const lens2Src = fs.readFileSync('apps/web/src/components/Lens2WaterfallLedger.tsx', 'utf-8');
 
 const lens1PadL = lens1Src.match(/const\s+padL\s*=\s*(\d+)/);
 const lens2PadL = lens2Src.match(/const\s+padL\s*=\s*(\d+)/);
@@ -225,8 +225,8 @@ check(
 );
 
 // 6. Verify Step-by-Step Input Wizard ([입력 1~5]) & Action Guide Output ([출력 1~2])
-const wizardSrc = fs.readFileSync('src/components/InputWizard.tsx', 'utf-8');
-const guideSrc = fs.readFileSync('src/components/ActionGuideView.tsx', 'utf-8');
+const wizardSrc = fs.readFileSync('apps/web/src/components/InputWizard.tsx', 'utf-8');
+const guideSrc = fs.readFileSync('apps/web/src/components/ActionGuideView.tsx', 'utf-8');
 
 check(
   appSrc.includes('InputWizard') && appSrc.includes('ActionGuideView'),
@@ -284,10 +284,10 @@ check(
 );
 
 // 10. ETF catalog client hygiene: timeout-guarded fetch, no stale session headers, no 6-row truncation, no raw fetch()
-const etfClientSrc = fs.readFileSync('src/components/EtfPortfolioBuilder.tsx', 'utf-8');
+const etfClientSrc = fs.readFileSync('apps/web/src/components/EtfPortfolioBuilder.tsx', 'utf-8');
 check(
-  fs.readFileSync('src/lib/fetchWithTimeout.ts', 'utf-8').includes('AbortController') &&
-    !fs.readFileSync('src/lib/fetchWithTimeout.ts', 'utf-8').includes('X-Fincorp-Session') &&
+  fs.readFileSync('apps/web/src/lib/fetchWithTimeout.ts', 'utf-8').includes('AbortController') &&
+    !fs.readFileSync('apps/web/src/lib/fetchWithTimeout.ts', 'utf-8').includes('X-Fincorp-Session') &&
     etfClientSrc.includes('fetchWithTimeout') &&
     !etfClientSrc.includes('sessionHeaders') &&
     !etfClientSrc.includes('X-App-Session') &&
@@ -300,7 +300,7 @@ check(
 
 // 11. ETF portfolio builder: presets + explorer component wired into PrecisionTuners, legacy hardcoded add policy gone,
 //     spouse ISA / pension edited as separate fields (no 50:50 overwrite), macro→detailed auto-fit
-const builderSrc = fs.readFileSync('src/components/EtfPortfolioBuilder.tsx', 'utf-8');
+const builderSrc = fs.readFileSync('apps/web/src/components/EtfPortfolioBuilder.tsx', 'utf-8');
 check(
   precisionTunersSrc.includes('<EtfPortfolioBuilder') &&
     !precisionTunersSrc.includes('amount: 100_000_000') &&
@@ -361,7 +361,7 @@ check(
 );
 
 // 13. Brand identity: NestWay Slider across HTML, App shell, InputWizard, ActionGuideView, package.json, solver, and ENGINE_ANALYSIS_REPORT.md
-const indexHtmlSrc = fs.readFileSync('index.html', 'utf-8');
+const indexHtmlSrc = fs.readFileSync('apps/web/index.html', 'utf-8');
 const pkgJsonSrc = JSON.parse(fs.readFileSync('package.json', 'utf-8'));
 const engineReportSrc = fs.readFileSync('ENGINE_ANALYSIS_REPORT.md', 'utf-8');
 check(
@@ -377,7 +377,7 @@ check(
 );
 
 // 14. Tab 2 UI & Preset Invariants (6 chronological presets including corp 50% & corp 100%, Step 1~9 refinements, FieldHelpBadge deduplication, PrecisionTuners sync)
-const presetsSrc = fs.readFileSync('src/engine/presets.ts', 'utf-8');
+const presetsSrc = fs.readFileSync('packages/engine/src/presets.ts', 'utf-8');
 check(
   PRESET_SCENARIOS.length === 6 &&
     PRESET_SCENARIOS[0].label === '40세 -> 45세 은퇴 (파이어족, 싱글)' &&
@@ -565,7 +565,7 @@ check(
 //     - Direct step jump from ActionGuideView top context chips (onJumpToWizardStep)
 //     - Quick return to Step 11 summary after clicking [수정 ✎] in InputWizard + dynamic default/custom status note on Step 1~10 card header
 //     - Lens3StrategyMatrix: remove stale "좌측 도크" and "(§17②3)" copy, persist checklist in localStorage, and add keyboard accessibility (role="button", tabIndex={0}) to .sub-option-row
-const lens3Src = fs.readFileSync('src/components/Lens3StrategyMatrix.tsx', 'utf-8');
+const lens3Src = fs.readFileSync('apps/web/src/components/Lens3StrategyMatrix.tsx', 'utf-8');
 check(
   appSrc.includes('wizardStep') &&
     appSrc.includes('selectedTile') &&
@@ -604,7 +604,7 @@ check(
 //     - Task 3: STEP 3 explains 3,000만 low-tax cap + 10-year deferred severance annuity pacing
 //     - Task 4: Lens3 & optimizer rename 가업승계 -> 가족법인 지분승계 and surface §45의5 / substantive work evidence; Lens2 shows 장부 - 청산세
 //     - Task 5: Slide 1 surfaces -2.0%p / P10 survival probability & care buffer; Print mode keeps the sensitivity band OFF (X5: band axis crushed strategy lines in PDF)
-const verdictSrc = fs.readFileSync('src/components/VerdictHeader.tsx', 'utf-8');
+const verdictSrc = fs.readFileSync('apps/web/src/components/VerdictHeader.tsx', 'utf-8');
 check(
   guideSrc.includes('예상 퇴직금 합계') &&
     guideSrc.includes('const isBest = c.strategyType === plan.winner;') &&
@@ -769,7 +769,7 @@ check(
 console.log(`  · v1.2.14 outsideCost verified on ${outsideRowsChecked} scenario-years`);
 
 // 29. v1.2.14 T3: 금융권 직역어 "마찰" 제거 → 세금·건보·유지비 / 새는 비용, 합계에 국민연금 추납 납입액 포함 명시
-const optimizerSrc = fs.readFileSync('src/engine/optimizer.ts', 'utf-8');
+const optimizerSrc = fs.readFileSync('packages/engine/src/optimizer.ts', 'utf-8');
 const frictionFiles = { lens1Src, lens2Src, lens3Src, guideSrc, optimizerSrc };
 const frictionLeft = Object.entries(frictionFiles)
   .filter(([, src]) => src.includes('마찰'))
@@ -801,7 +801,7 @@ import {
   getMonthlyLivingExpenseForAge,
   normalizeCashflow,
   runCanonicalLedger as t4Run,
-} from '../src/engine';
+} from '@nestway/engine';
 {
   check(
     /getMonthlyLivingExpenseForAge\(\s*inputs\.transition\.targetRetirementAgeSelf,\s*inputs\.cashflow\.targetNetMonthlyLivingExpense,\s*normalizeCashflow\(inputs\.cashflow\)\.activeSeniorConfig\s*\)/.test(wizardSrc),
@@ -822,8 +822,8 @@ import {
 }
 
 // 31. v1.2.14 T5: 수익률 시나리오 선택기(낮게 −3%p / 기본 / 높게 +3%p) + 밴드는 returnShiftPct 누적(D3)
-const bandSrc = fs.readFileSync('src/engine/sensitivityBand.ts', 'utf-8');
-const kernelSrc = fs.readFileSync('src/engine/ledgerKernel.ts', 'utf-8');
+const bandSrc = fs.readFileSync('packages/engine/src/sensitivityBand.ts', 'utf-8');
+const kernelSrc = fs.readFileSync('packages/engine/src/ledgerKernel.ts', 'utf-8');
 check(
   ["[-3, '낮게 −3%p']", "[0, '기본']", "[3, '높게 +3%p']"].every((l) => wizardSrc.includes(l)) &&
     wizardSrc.includes('returnShiftPct: shift') &&
@@ -896,7 +896,7 @@ check(
 );
 
 // 34. dev-ux B1 (U1/U2/X5): responsive top-bar + measured-width SVG charts with print-safe 780 fallback
-const chartHookSrc = fs.readFileSync('src/components/useChartWidth.ts', 'utf-8');
+const chartHookSrc = fs.readFileSync('apps/web/src/components/useChartWidth.ts', 'utf-8');
 check(
   appSrc.includes('className="label-short"') &&
     appSrc.includes("aria-current={appMode === 'guide' ? 'page' : undefined}") &&
@@ -989,7 +989,7 @@ check(
   check(optimalTradeoffNote(cardsA, 'hybrid').includes('최적 기준: 100세 세후 순자산 최대') && optimalTradeoffNote(cardsA, 'hybrid').includes('개인 100%'), 'trade-off note names the higher-spend rival');
   check(!optimalTradeoffNote(cardsA, 'personal').includes('단,'), 'no trade-off line when best already has the highest spend');
 
-  const verdictHeroSrc = fs.readFileSync('src/components/VerdictHeader.tsx', 'utf-8');
+  const verdictHeroSrc = fs.readFileSync('apps/web/src/components/VerdictHeader.tsx', 'utf-8');
   check(
     verdictHeroSrc.includes('export const VerdictHero') &&
       verdictHeroSrc.includes('title={`연산 ${plan.computeTimeMs}ms`}') &&
@@ -1024,8 +1024,8 @@ check(
   'X4: 만원 inputs read out amounts >= 1억 as Korean units',
 );
 {
-  const liveChipSrc = fs.readFileSync('src/components/WizardLiveChip.tsx', 'utf-8');
-  const vhSrc = fs.readFileSync('src/components/VerdictHeader.tsx', 'utf-8');
+  const liveChipSrc = fs.readFileSync('apps/web/src/components/WizardLiveChip.tsx', 'utf-8');
+  const vhSrc = fs.readFileSync('apps/web/src/components/VerdictHeader.tsx', 'utf-8');
   check(
     (wizardSrc.match(/readoutWon=\{10_000\}/g) ?? []).length >= 19 &&
       wizardSrc.includes("aria-current={isCurrent ? 'step' : undefined}") &&
@@ -1064,7 +1064,7 @@ check(
 
 // 38. dev-ux B5 (#61 P1-a): 법인 미설립 최적안(법인 0%)이면 출구 매트릭스·분석03 요약은 '법인 100% 가정 참고치'로 표시, BEST EXIT 숨김
 {
-  const lens3Src = fs.readFileSync('src/components/Lens3StrategyMatrix.tsx', 'utf-8');
+  const lens3Src = fs.readFileSync('apps/web/src/components/Lens3StrategyMatrix.tsx', 'utf-8');
   const noCorpPreset = PRESET_SCENARIOS.find((p) => p.id === 'early-45-50');
   const noCorpPlan = noCorpPreset ? solveOptimizationMasterPlan(defineInputs(noCorpPreset.inputs)) : null;
   check(
@@ -1085,7 +1085,7 @@ check(
 
 // 39. dev-ux B6: 국민연금 개시연령은 엔진 getPensionClaimStartAge(출생연도별 법정연령 ±5) — 60세 프리셋(1966년생)은 59/64/69세
 {
-  const lens3SrcB6 = fs.readFileSync('src/components/Lens3StrategyMatrix.tsx', 'utf-8');
+  const lens3SrcB6 = fs.readFileSync('apps/web/src/components/Lens3StrategyMatrix.tsx', 'utf-8');
   check(
     claimStartAge('early', 60) === 59 && claimStartAge('normal', 60) === 64 && claimStartAge('deferred', 60) === 69 &&
       claimStartAge('normal', 50) === 65 &&
@@ -1104,7 +1104,7 @@ check(
 
 // 40. dev-ux B7 (#76): 국민연금 ROI 설명문 방향 = 엔진 비교(연기 vs 정상 100세 순자산) — 연기 권고 화면에 '정상이 더 큼' 단정 금지
 {
-  const lens3SrcB7 = fs.readFileSync('src/components/Lens3StrategyMatrix.tsx', 'utf-8');
+  const lens3SrcB7 = fs.readFileSync('apps/web/src/components/Lens3StrategyMatrix.tsx', 'utf-8');
   check(
     lens3SrcB7.includes('const deferredWins =') &&
       lens3SrcB7.includes('{deferredWins ? (') &&
@@ -1184,12 +1184,12 @@ check(
 
 // 43. Batch 3 (UX Usability, Contrast, Unit Consistency & HNWI Tax Scope UI Controls)
 {
-  const cssB3 = fs.readFileSync('src/styles.css', 'utf-8');
-  const precB3 = fs.readFileSync('src/components/PrecisionTuners.tsx', 'utf-8');
-  const guideB3 = fs.readFileSync('src/components/ActionGuideView.tsx', 'utf-8');
-  const wizB3 = fs.readFileSync('src/components/InputWizard.tsx', 'utf-8');
-  const lens2B3 = fs.readFileSync('src/components/Lens2WaterfallLedger.tsx', 'utf-8');
-  const lens3B3 = fs.readFileSync('src/components/Lens3StrategyMatrix.tsx', 'utf-8');
+  const cssB3 = fs.readFileSync('apps/web/src/styles.css', 'utf-8');
+  const precB3 = fs.readFileSync('apps/web/src/components/PrecisionTuners.tsx', 'utf-8');
+  const guideB3 = fs.readFileSync('apps/web/src/components/ActionGuideView.tsx', 'utf-8');
+  const wizB3 = fs.readFileSync('apps/web/src/components/InputWizard.tsx', 'utf-8');
+  const lens2B3 = fs.readFileSync('apps/web/src/components/Lens2WaterfallLedger.tsx', 'utf-8');
+  const lens3B3 = fs.readFileSync('apps/web/src/components/Lens3StrategyMatrix.tsx', 'utf-8');
 
   // 1. CSS Contrast & Dark Mode & Sticky Table Column (all before B9 U4)
   const b9Index = cssB3.indexOf('B9 (U4)');
@@ -1272,8 +1272,8 @@ check(
 
 // v2 B3b (U-1): 위저드 Step 10/11 활성 비율과 Lens1 궤적은 activeLedger(auto=권고) 기준 — 수학적 r* 카드 고정 금지
 {
-  const wizSrcB3 = fs.readFileSync('src/components/InputWizard.tsx', 'utf-8');
-  const lens1SrcB3 = fs.readFileSync('src/components/Lens1AllocationTrack.tsx', 'utf-8');
+  const wizSrcB3 = fs.readFileSync('apps/web/src/components/InputWizard.tsx', 'utf-8');
+  const lens1SrcB3 = fs.readFileSync('apps/web/src/components/Lens1AllocationTrack.tsx', 'utf-8');
   check(
     wizSrcB3.includes('const activePersonalRatio = plan.activeLedger.personalRatio;') &&
       wizSrcB3.includes('자동 권고 (개인 ${recommendedPersonalRatio}%') &&
@@ -1288,9 +1288,9 @@ check(
 
 // v2 B4: U-3 각주 법인세율·CSV 실질가치, U-4 Step 7 IRP 표기·탭 복원, D1 세액공제 가정, D3 팝오버 방향
 {
-  const lens2SrcB4 = fs.readFileSync('src/components/Lens2WaterfallLedger.tsx', 'utf-8');
-  const wizSrcB4 = fs.readFileSync('src/components/InputWizard.tsx', 'utf-8');
-  const cssB4 = fs.readFileSync('src/styles.css', 'utf-8');
+  const lens2SrcB4 = fs.readFileSync('apps/web/src/components/Lens2WaterfallLedger.tsx', 'utf-8');
+  const wizSrcB4 = fs.readFileSync('apps/web/src/components/InputWizard.tsx', 'utf-8');
+  const cssB4 = fs.readFileSync('apps/web/src/styles.css', 'utf-8');
   check(
     !lens2SrcB4.includes('법인세(9%)') &&
       lens2SrcB4.includes('CORP_TAX_PCT.transparent') &&
@@ -1323,7 +1323,7 @@ check(
 
 // v1.2.17: '표준 예시' 버튼 제거 유지 & localStorage 복원 보존
 {
-  const wizSrcGuest = fs.readFileSync('src/components/InputWizard.tsx', 'utf-8');
+  const wizSrcGuest = fs.readFileSync('apps/web/src/components/InputWizard.tsx', 'utf-8');
   check(
     !wizSrcGuest.includes('표준 예시') && !wizSrcGuest.includes('createStandard19ScenarioInputs'),
     "'표준 예시 (50세 → 53세 은퇴)' 버튼·빌더 제거",
@@ -1332,9 +1332,9 @@ check(
 
 // v1.2.18 브리핑 간결화 1단계: ⓘ 팝업(브라우저 기본 popover) — 설명문은 팝업으로 이동(삭제 금지), PDF는 펼침 유지
 {
-  const guideSrcD1 = fs.readFileSync('src/components/ActionGuideView.tsx', 'utf-8');
-  const heroSrcD1 = fs.readFileSync('src/components/VerdictHeader.tsx', 'utf-8');
-  const popSrcD1 = fs.readFileSync('src/components/InfoPop.tsx', 'utf-8');
+  const guideSrcD1 = fs.readFileSync('apps/web/src/components/ActionGuideView.tsx', 'utf-8');
+  const heroSrcD1 = fs.readFileSync('apps/web/src/components/VerdictHeader.tsx', 'utf-8');
+  const popSrcD1 = fs.readFileSync('apps/web/src/components/InfoPop.tsx', 'utf-8');
   check(
     popSrcD1.includes('popover="auto"') && popSrcD1.includes('popoverTarget={id}') && popSrcD1.includes('popoverTargetAction="hide"'),
     'InfoPop은 브라우저 기본 popover(auto·light-dismiss)와 popovertarget 버튼으로 구현',
@@ -1391,8 +1391,8 @@ check(
 
 // 27. v1.2.20 & v1.2.21: 다열 카드 팝업 wide 패널 선별 적용 및 팝업 내부 레이아웃 정합
 {
-  const infoPopSrc = fs.readFileSync('src/components/InfoPop.tsx', 'utf-8');
-  const sincereSrc = fs.readFileSync('src/components/SincereFilingGuide.tsx', 'utf-8');
+  const infoPopSrc = fs.readFileSync('apps/web/src/components/InfoPop.tsx', 'utf-8');
+  const sincereSrc = fs.readFileSync('apps/web/src/components/SincereFilingGuide.tsx', 'utf-8');
   const widePop = (label: string) => new RegExp(`<InfoPop label="${label}"[^>]*\\swide[\\s>]`).test(guideSrc);
   check(
     infoPopSrc.includes('wide?: boolean') &&
@@ -1420,9 +1420,9 @@ check(
 
 // 44. Batch 4 (4-Part PDF Masterplan, Statutory Receipt Appendix, CSV Parity & v1.2.23 Release)
 {
-  const cssB4 = fs.readFileSync('src/styles.css', 'utf-8');
-  const guideB4 = fs.readFileSync('src/components/ActionGuideView.tsx', 'utf-8');
-  const lens2B4 = fs.readFileSync('src/components/Lens2WaterfallLedger.tsx', 'utf-8');
+  const cssB4 = fs.readFileSync('apps/web/src/styles.css', 'utf-8');
+  const guideB4 = fs.readFileSync('apps/web/src/components/ActionGuideView.tsx', 'utf-8');
+  const lens2B4 = fs.readFileSync('apps/web/src/components/Lens2WaterfallLedger.tsx', 'utf-8');
 
   // 1. CSS A4 Landscape multi-column collapse guards and orphan prevention
   const b9Index = cssB4.indexOf('B9 (U4)');
@@ -1615,7 +1615,7 @@ check(
 
 // 35. v1.2.26 Task 1: Warm Paper & Ink Editorial Binder Tokens + Dark/Print Isolation
 {
-  const cssT1 = fs.readFileSync('src/styles.css', 'utf-8');
+  const cssT1 = fs.readFileSync('apps/web/src/styles.css', 'utf-8');
   const b9IdxT1 = cssT1.indexOf('B9 (U4)');
   check(b9IdxT1 > 0, 'B9 (U4) block must exist in styles.css');
   const preB9T1 = cssT1.slice(0, b9IdxT1);
@@ -1637,8 +1637,8 @@ check(
 
 // 36. v1.2.26 Task 2: Editorial Masthead, 3-Mode Trapezoidal Binder Tabs & Sheet Frame
 {
-  const appT2 = fs.readFileSync('src/App.tsx', 'utf-8');
-  const cssT2 = fs.readFileSync('src/styles.css', 'utf-8');
+  const appT2 = fs.readFileSync('apps/web/src/App.tsx', 'utf-8');
+  const cssT2 = fs.readFileSync('apps/web/src/styles.css', 'utf-8');
   const b9IdxT2 = cssT2.indexOf('B9 (U4)');
   const preB9T2 = cssT2.slice(0, b9IdxT2);
   check(
@@ -1660,7 +1660,7 @@ check(
 
 // 37. v1.2.26 Task 3: FLYQ/Misso Editorial Card Framing, Monospace Indices & Active Butter Header
 {
-  const cssT3 = fs.readFileSync('src/styles.css', 'utf-8');
+  const cssT3 = fs.readFileSync('apps/web/src/styles.css', 'utf-8');
   const b9IdxT3 = cssT3.indexOf('B9 (U4)');
   const preB9T3 = cssT3.slice(0, b9IdxT3);
   check(
@@ -1677,7 +1677,7 @@ check(
 
 // 38. v1.2.26 Task 4: Soft Inner Form Border Hierarchy (1px --border-subtle + focus ring) vs Outer Ink Frame
 {
-  const cssT4 = fs.readFileSync('src/styles.css', 'utf-8');
+  const cssT4 = fs.readFileSync('apps/web/src/styles.css', 'utf-8');
   const b9IdxT4 = cssT4.indexOf('B9 (U4)');
   const preB9T4 = cssT4.slice(0, b9IdxT4);
   check(
@@ -1691,7 +1691,7 @@ check(
 //     Dark-mode WCAG AA status/accent fill contrast (--on-status / --accent-fill), Print dark-mode isolation,
 //     Binder-sheet stacking context safety (no z-index on .binder-sheet), and inactive folder-tab bottom border
 {
-  const cssRev = fs.readFileSync('src/styles.css', 'utf-8');
+  const cssRev = fs.readFileSync('apps/web/src/styles.css', 'utf-8');
   const b9IdxRev = cssRev.indexOf('B9 (U4)');
   const preB9Rev = cssRev.slice(0, b9IdxRev);
   check(
@@ -1710,8 +1710,8 @@ check(
 // 40. Engine & UX Refinement UI Parity: Step 3 미실현 평가차익, Step 9 자녀 피부양자 & 공시가 물가연동 & 주택연금 명목 명시,
 //     Step 10 소프트 디스클로저 & 부부 100% 주주 전제 & 가수금 정량 경고 & 기장료 물가연동, ActionGuideView Day-0 이전세, Lens2 툴팁
 {
-  const cssRefine = fs.readFileSync('src/styles.css', 'utf-8');
-  const actionGuideSrcRefine = fs.readFileSync('src/components/ActionGuideView.tsx', 'utf-8');
+  const cssRefine = fs.readFileSync('apps/web/src/styles.css', 'utf-8');
+  const actionGuideSrcRefine = fs.readFileSync('apps/web/src/components/ActionGuideView.tsx', 'utf-8');
   check(
     wizardSrc.includes('기보유 미실현 평가차익 비중') &&
       wizardSrc.includes('initialUnrealizedGainPercent') &&

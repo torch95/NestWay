@@ -11,7 +11,7 @@ import {
   type CorporateTaxType,
   type LumpSumCashflowEvent,
   type SimulationInputs,
-} from '../engine';
+} from '@nestway/engine';
 import { CORP_TAX_PCT, FieldHelpBadge, NumericInput } from './ControlDock';
 import { EtfPortfolioBuilder } from './EtfPortfolioBuilder';
 

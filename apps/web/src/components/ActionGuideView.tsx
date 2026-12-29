@@ -4,7 +4,7 @@ import {
   formatKRW,
   type OptimizationMasterPlan,
   type SimulationInputs,
-} from '../engine';
+} from '@nestway/engine';
 import { Lens1AllocationTrack } from './Lens1AllocationTrack';
 import { Lens2WaterfallLedger } from './Lens2WaterfallLedger';
 import { Lens3StrategyMatrix } from './Lens3StrategyMatrix';
@@ -26,7 +26,7 @@ import {
   shouldShowPlanB,
   strategyCardPills,
   type PlanBLevers,
-} from './planVerdict';
+} from '@nestway/engine';
 
 export type AnalysisTileKey = 'tile1' | 'tile2' | 'tile3' | 'tile4';
 

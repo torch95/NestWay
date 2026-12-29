@@ -6,8 +6,8 @@ import {
   solveNestWaySlider,
   type OptimizationMasterPlan,
   type SimulationInputs,
-} from './engine';
-import { buildScenarioFilename, parseScenarioJson, serializeScenario } from './lib/scenarioIo';
+} from '@nestway/engine';
+import { buildScenarioFilename, parseScenarioJson, serializeScenario } from '@nestway/engine';
 
 const THEME_KEY = 'retire_opt_theme_v1';
 const LOCAL_INPUTS_KEY = 'retire_opt_inputs_v1';

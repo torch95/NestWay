@@ -24,7 +24,8 @@ for f in test/*.test.ts; do
   fi
 done
 if "$NODE" node_modules/typescript/bin/tsc --noEmit; then echo "[PASS] tsc --noEmit"; else echo "[FAIL] tsc"; fail=1; fi
-if py_out=$(python3 -m unittest discover tests 2>&1); then
+if "$NODE" node_modules/typescript/bin/tsc -p packages/engine/tsconfig.json --noEmit; then echo "[PASS] tsc engine --noEmit"; else echo "[FAIL] tsc engine"; fail=1; fi
+if py_out=$(PYTHONPATH=apps/web python3 -m unittest discover tests 2>&1); then
   echo "$py_out" | tail -n 3; echo "[PASS] python unittest"
 else
   echo "$py_out" | tail -n 40; echo "[FAIL] python unittest"; fail=1

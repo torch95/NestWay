@@ -4,15 +4,16 @@
   "license": "MIT",
   "version": "1.2.26",
   "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "start": "python3 server.py",
-    "test": "bash scripts/run_tests.sh"
-  },
-  "dependencies": {
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "dev": "npm run dev -w @nestway/web",
+    "build": "npm run build -w @nestway/web",
+    "start": "python3 apps/web/server.py",
+    "test": "bash scripts/run_tests.sh",
+    "typecheck": "tsc --noEmit && tsc -p packages/engine/tsconfig.json --noEmit"
   },
   "devDependencies": {
     "@types/react": "^19.0.0",

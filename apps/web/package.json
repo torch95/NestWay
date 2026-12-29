@@ -1,0 +1,15 @@
+{
+  "name": "@nestway/web",
+  "version": "1.2.26",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@nestway/engine": "*",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}

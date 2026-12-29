@@ -5,8 +5,8 @@ import {
   type OptimizationMasterPlan,
   type PensionClaimTiming,
   type SimulationInputs,
-} from '../engine';
-import { claimStartAge, pickActiveCard } from './planVerdict';
+} from '@nestway/engine';
+import { claimStartAge, pickActiveCard } from '@nestway/engine';
 
 export interface Lens3StrategyMatrixProps {
   plan: OptimizationMasterPlan;

@@ -18,11 +18,11 @@ import {
   type PensionClaimTiming,
   type RealEstateStrategyType,
   type SimulationInputs,
-} from '../engine';
+} from '@nestway/engine';
 import { CORP_TAX_PCT, FIELD_HELP_CATALOG, FieldHelpBadge, NumericInput } from './ControlDock';
 import { EtfPortfolioBuilder } from './EtfPortfolioBuilder';
 import { PrecisionTuners } from './PrecisionTuners';
-import { claimStartAge, claimTimingLabel, formatDdayAmount } from './planVerdict';
+import { claimStartAge, claimTimingLabel, formatDdayAmount } from '@nestway/engine';
 import { WizardLiveChip } from './WizardLiveChip';
 
 export interface InputWizardProps {

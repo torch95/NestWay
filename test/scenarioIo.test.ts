@@ -1,5 +1,5 @@
-import { PRESET_SCENARIOS, defineInputs, solveNestWaySlider } from '../src/engine';
-import { buildScenarioFilename, parseScenarioJson, serializeScenario } from '../src/lib/scenarioIo';
+import { PRESET_SCENARIOS, defineInputs, solveNestWaySlider } from '@nestway/engine';
+import { buildScenarioFilename, parseScenarioJson, serializeScenario } from '@nestway/engine';
 
 declare function require(id: string): {
   existsSync(p: string): boolean;

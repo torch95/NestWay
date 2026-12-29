@@ -15,7 +15,7 @@ import {
   type PortfolioPreset,
   type PortfolioPresetId,
   type SimulationInputs,
-} from '../engine';
+} from '@nestway/engine';
 import { fetchWithTimeout } from '../lib/fetchWithTimeout';
 import { NumericInput } from './ControlDock';
 

@@ -211,7 +211,7 @@ class ServerBackendTest(unittest.TestCase):
       self.assertEqual(by_ticker["069500"]["dividendYield"], 2.0)
 
   def test_portfolio_presets_reference_only_existing_tickers(self):
-    preset_file = server.BASE_DIR / "src" / "engine" / "portfolioPresets.ts"
+    preset_file = server.REPO_ROOT / "packages" / "engine" / "src" / "portfolioPresets.ts"
     if not preset_file.exists():
       self.skipTest("portfolioPresets.ts not created yet")
     if not server.ETF_DB_PATH.exists():
@@ -234,8 +234,11 @@ class ServerBackendTest(unittest.TestCase):
         os.environ["HOST"] = orig_host
 
   def test_no_passcode_hint_or_plaintext_fallback_in_repo(self):
-    for p in server.BASE_DIR.rglob("*"):
-      if not p.is_file() or p.suffix not in (".py", ".ts", ".tsx", ".html") or "node_modules" in p.parts:
+    skip_dirs = {"node_modules", ".git", ".agents", "dist", "dist-test"}
+    for p in server.REPO_ROOT.rglob("*"):
+      if any(part in skip_dirs for part in p.parts):
+        continue
+      if not p.is_file() or p.suffix not in (".py", ".ts", ".tsx", ".html"):
         continue
       if p.name == "test_server.py":
         continue

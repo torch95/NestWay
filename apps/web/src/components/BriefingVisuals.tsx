@@ -1,5 +1,5 @@
 import React from 'react';
-import { formatKRW, type CanonicalYearRow } from '../engine';
+import { formatKRW, type CanonicalYearRow } from '@nestway/engine';
 
 /**
  * 브리핑 슬라이드 전용 경량 시각 요소 (새 금융 계산 없음 — 원장·카드 값만 그림).

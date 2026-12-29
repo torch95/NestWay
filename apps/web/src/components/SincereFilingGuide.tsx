@@ -1,6 +1,6 @@
 import React from 'react';
-import type { SincereFilingSummary } from '../engine/types';
-import { sincereFilingStatusLine } from '../engine/sincereFiling';
+import type { SincereFilingSummary } from '@nestway/engine';
+import { sincereFilingStatusLine } from '@nestway/engine';
 import { CORP_TAX_PCT } from './ControlDock';
 
 /**

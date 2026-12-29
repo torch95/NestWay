@@ -5,7 +5,7 @@ import {
   CORPORATE_TAX_RATE_TRANSPARENT,
   ISA_SEPARATE_TAX_RATE,
   formatKRW,
-} from '../engine';
+} from '@nestway/engine';
 
 /** 법인세율 표기(지방세 포함 %) — 엔진 constants에서 읽어 UI 문구와 계산 세율이 어긋나지 않게 한다. */
 const pct = (rate: number) => Number((rate * 100).toFixed(1));

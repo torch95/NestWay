@@ -11,9 +11,10 @@ import sys
 import urllib.parse
 
 BASE_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BASE_DIR.parent.parent
 DIST_DIR = BASE_DIR / "dist"
-ENV_FILE = BASE_DIR / ".env"
-ETF_DB_PATH = BASE_DIR / "etf_universe.db"
+ENV_FILE = BASE_DIR / ".env" if (BASE_DIR / ".env").exists() else REPO_ROOT / ".env"
+ETF_DB_PATH = BASE_DIR / "etf_universe.db" if (BASE_DIR / "etf_universe.db").exists() else REPO_ROOT / "etf_universe.db"
 
 
 def read_env_value(key: str, default: str = "") -> str:
@@ -233,7 +234,7 @@ class WorkbenchRequestHandler(http.server.SimpleHTTPRequestHandler):
   def translate_path(self, path: str) -> str:
     resolved = Path(super().translate_path(path)).resolve()
     dist_resolved = DIST_DIR.resolve()
-    if not str(resolved).startswith(str(dist_resolved)):
+    if not resolved.is_relative_to(dist_resolved):
       return str(dist_resolved / "index.html")
     return str(resolved)
 

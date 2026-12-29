@@ -8,8 +8,8 @@ import {
   getPensionClaimStartAge,
   getStatutoryPensionAge,
   getStressAdjustedGrowthRate,
-} from '../src/engine/pensionAndEtf';
-import { DEFAULT_SIMULATION_INPUTS } from '../src/engine/presets';
+} from '@nestway/engine';
+import { DEFAULT_SIMULATION_INPUTS } from '@nestway/engine';
 
 function check(cond: boolean, msg: string): void {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);
@@ -123,7 +123,7 @@ check(
 );
 
 // 7. KR_INDEX 국내 시장대표지수 ETF 매매차익 비과세(krxTaxableGainRatio === 0) 및 273130 채권 프리셋 보정 검증
-import { STARTER_SHELTERED_ETF_HOLDINGS } from '../src/engine/presets';
+import { STARTER_SHELTERED_ETF_HOLDINGS } from '@nestway/engine';
 const krIndexEval = evaluatePortfolio({
   totalInvestment: 500_000_000,
   investmentHorizon: 30,

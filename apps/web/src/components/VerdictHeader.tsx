@@ -1,5 +1,5 @@
 import React from 'react';
-import { formatKRW, type MonteCarloAssumptions, type OptimizationMasterPlan } from '../engine';
+import { formatKRW, type MonteCarloAssumptions, type OptimizationMasterPlan } from '@nestway/engine';
 import {
   VERDICT_BUFFER_MIN_WON,
   VERDICT_SURVIVAL_MIN_PCT,
@@ -8,7 +8,7 @@ import {
   isBorderlineSurvival,
   pickActiveCard,
   survivalAssumptionText,
-} from './planVerdict';
+} from '@nestway/engine';
 import { InfoPop } from './InfoPop';
 
 export interface VerdictHeaderProps {

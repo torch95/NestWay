@@ -1,6 +1,6 @@
-import { solveOptimizationMasterPlan } from '../src/engine/optimizer';
-import { DEFAULT_SIMULATION_INPUTS, defineInputs } from '../src/engine/presets';
-import { assessSincereFiling, sincereFilingStatusLine, summarizeSincereFiling } from '../src/engine/sincereFiling';
+import { solveOptimizationMasterPlan } from '@nestway/engine';
+import { DEFAULT_SIMULATION_INPUTS, defineInputs } from '@nestway/engine';
+import { assessSincereFiling, sincereFilingStatusLine, summarizeSincereFiling } from '@nestway/engine';
 
 declare function require(id: 'fs'): {
   readdirSync(p: string): string[];
@@ -89,17 +89,17 @@ function walk(dir: string): string[] {
   });
 }
 let scannedFiles = 0;
-for (const file of walk('src')) {
+for (const file of [...walk('packages/engine/src'), ...walk('apps/web/src')]) {
   const srcText = readFileSync(file, 'utf8');
   scannedFiles++;
   for (const term of ['주식회사', '(주)']) check(!srcText.includes(term), `${file}: no company-form string`);
 }
 check(scannedFiles > 10, 'scanned src tree');
-const guideSrc = readFileSync('src/components/SincereFilingGuide.tsx', 'utf8');
+const guideSrc = readFileSync('apps/web/src/components/SincereFilingGuide.tsx', 'utf8');
 check(!guideSrc.includes('9.9%') && !guideSrc.includes('19%') && !guideSrc.includes('9%'), 'guide uses 2026 rates via CORP_TAX_PCT only');
 for (const must of ['659902', '세무대리인', '실질과세', '50%', 'CORP_TAX_PCT.transparent', 'CORP_TAX_PCT.normalLow'])
   check(guideSrc.includes(must), `guide includes ${must}`);
-const agvSrc = readFileSync('src/components/ActionGuideView.tsx', 'utf8');
+const agvSrc = readFileSync('apps/web/src/components/ActionGuideView.tsx', 'utf8');
 check((agvSrc.match(/<SincereFilingGuide /g) || []).length === 2, 'guide rendered in slide 5 InfoPop and PDF PART III');
 
 console.log(

@@ -1,13 +1,13 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { chartHeightFor, useChartWidth } from './useChartWidth';
-import { claimStartAge, optimalTradeoffNote, strategyCardPills } from './planVerdict';
+import { claimStartAge, optimalTradeoffNote, strategyCardPills } from '@nestway/engine';
 import { CORP_TAX_PCT } from './ControlDock';
 import {
   evaluateSensitivityBand,
   formatKRW,
   type OptimizationMasterPlan,
   type StrategySummaryCard,
-} from '../engine';
+} from '@nestway/engine';
 
 /**
  * 배분 곡선 점 탭 처리: 마우스는 클릭 즉시 적용(기존 동작).

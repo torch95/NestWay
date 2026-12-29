@@ -2,13 +2,13 @@ import {
   resolveCorporateExitBreakdown,
   resolvePersonalExitNetWorth,
   runCanonicalLedger,
-} from '../src/engine/ledgerKernel';
-import { solveOptimizationMasterPlan } from '../src/engine/optimizer';
+} from '@nestway/engine';
+import { solveOptimizationMasterPlan } from '@nestway/engine';
 import {
   DEFAULT_SIMULATION_INPUTS,
   defineInputs,
   PRESET_SCENARIOS,
-} from '../src/engine/presets';
+} from '@nestway/engine';
 import {
   calculateCorporateTax,
   calculateIndividualCombinedTax,
@@ -16,10 +16,10 @@ import {
   calculateRegionalHealthInsurance,
   calculateRetirementIncomeTax,
   solveExecutivePayroll,
-} from '../src/engine/taxAndHealth';
-import { calculateAnnualPublicPension } from '../src/engine/pensionAndEtf';
-import { WORKPLACE_MIN_MONTHLY_SALARY_PER_EXEC } from '../src/engine/constants';
-import { getMonthlyLivingExpenseForAge } from '../src/engine/types';
+} from '@nestway/engine';
+import { calculateAnnualPublicPension } from '@nestway/engine';
+import { WORKPLACE_MIN_MONTHLY_SALARY_PER_EXEC } from '@nestway/engine';
+import { getMonthlyLivingExpenseForAge } from '@nestway/engine';
 
 function check(cond: boolean, msg: string): void {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);

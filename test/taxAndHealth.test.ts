@@ -17,8 +17,8 @@ import {
   getRegionalPropertyPoints,
   householdHealthFinancialIncome,
   solveExecutivePayroll,
-} from '../src/engine/taxAndHealth';
-import { DEFAULT_SIMULATION_INPUTS } from '../src/engine/presets';
+} from '@nestway/engine';
+import { DEFAULT_SIMULATION_INPUTS } from '@nestway/engine';
 import {
   CORPORATE_TAX_RATE_NORMAL_HIGH,
   CORPORATE_TAX_RATE_NORMAL_LOW,
@@ -32,7 +32,7 @@ import {
   REGIONAL_HEALTH_POINT_VALUE_KRW,
   getNationalPensionRateEmployee,
   getNationalPensionRateTotal,
-} from '../src/engine/constants';
+} from '@nestway/engine';
 
 function check(cond: boolean, msg: string): void {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);

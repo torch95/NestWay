@@ -4,13 +4,13 @@ import {
   evaluateSensitivityBand,
   PRESET_SCENARIOS,
   solveOptimizationMasterPlan,
-} from '../src/engine';
-import { runCanonicalLedger } from '../src/engine/ledgerKernel';
-import { evaluatePortfolio } from '../src/engine/pensionAndEtf';
-import { formatKRW } from '../src/engine/presets';
-import { recommendAllocation, solveSustainableMonthlyLiving } from '../src/engine/optimizer';
-import { pickActiveCard } from '../src/components/planVerdict';
-import { generateAnnualReturnPath, mulberry32, shiftInputsReturn } from '../src/engine/sensitivityBand';
+} from '@nestway/engine';
+import { runCanonicalLedger } from '@nestway/engine';
+import { evaluatePortfolio } from '@nestway/engine';
+import { formatKRW } from '@nestway/engine';
+import { recommendAllocation, solveSustainableMonthlyLiving } from '@nestway/engine';
+import { pickActiveCard } from '@nestway/engine';
+import { generateAnnualReturnPath, mulberry32, shiftInputsReturn } from '@nestway/engine';
 
 function check(cond: boolean, msg: string): void {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);

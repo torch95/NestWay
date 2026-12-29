@@ -1,12 +1,14 @@
 import {
-  DEFAULT_ACTIVE_SENIOR_CONFIG,
   DEFAULT_SIMULATION_INPUTS,
   STARTER_ETF_HOLDINGS,
   defineInputs,
-  solveNestWaySlider,
+} from './presets';
+import { solveNestWaySlider } from './optimizer';
+import {
+  DEFAULT_ACTIVE_SENIOR_CONFIG,
   type EtfHolding,
   type SimulationInputs,
-} from '../engine';
+} from './types';
 
 const MAX_IMPORT_BYTES = 1_048_576;
 

@@ -1,16 +1,15 @@
-import {
-  SIMULATION_BASE_YEAR,
-  formatKRW,
-  getPensionClaimStartAge,
-  getPensionTimingMultiplier,
-  runCanonicalLedger,
-  type AllocationRecommendation,
-  type PensionClaimTiming,
-  type CanonicalYearRow,
-  type MonteCarloAssumptions,
-  type OptimizationMasterPlan,
-  type SimulationInputs,
-} from '../engine';
+import { SIMULATION_BASE_YEAR } from './constants';
+import { formatKRW } from './presets';
+import { getPensionClaimStartAge, getPensionTimingMultiplier } from './pensionAndEtf';
+import { runCanonicalLedger } from './ledgerKernel';
+import type { MonteCarloAssumptions } from './sensitivityBand';
+import type {
+  AllocationRecommendation,
+  PensionClaimTiming,
+  CanonicalYearRow,
+  OptimizationMasterPlan,
+  SimulationInputs,
+} from './types';
 
 /**
  * 표시 전용 판정·환산 헬퍼 (새 금융 로직 없음 — 엔진 산출값만 매핑).
