@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "useDefineForClassFields": true,
+    "lib": ["ES2023"],
+    "module": "ESNext",
+    "skipLibCheck": true,
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "isolatedModules": true,
+    "moduleDetection": "force",
+    "noEmit": true,
+    "strict": true,
+    "noUnusedLocals": false,
+    "noUnusedParameters": false,
+    "noFallthroughCasesInSwitch": true,
+    "paths": {
+      "@nestway/engine": ["../../../packages/engine/src/index.ts"],
+      "@nestway/agent": ["../../../packages/agent/src/index.ts"]
+    }
+  },
+  "include": [
+    "src",
+    "types/node-globals.d.ts",
+    "../../../packages/engine/types/runtime-globals.d.ts"
+  ]
+}

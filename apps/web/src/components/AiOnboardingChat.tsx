@@ -24,11 +24,17 @@ import {
 } from '@nestway/engine';
 import {
   type ChatMessageItem,
+  type OcrExtractResponse,
+  type ProxyHealth,
+  type ProxyTurnInfo,
   type QuickActionId,
   advanceInterviewFromToolCall,
   checkUserInputPii,
+  extractOcrCandidatePatch,
+  isProxyProviderAvailable,
   runByokChatTurn,
   runDeterministicQuickAction,
+  runProxyChatTurn,
 } from '../lib/aiClient';
 import {
   BYOK_PROVIDER_LABELS,
@@ -43,6 +49,12 @@ export interface AiOnboardingChatProps {
   interviewState: InterviewState;
   messages: ChatMessageItem[];
   byokConfig: ByokConfig | null;
+  proxyHealth?: ProxyHealth | null;
+  proxySessionToken?: string | null;
+  proxyTurnInfo?: ProxyTurnInfo | null;
+  proToken?: string | null;
+  onUpdateProxySession?: (info: ProxyTurnInfo) => void;
+  onClearProxySession?: () => void;
   onUpdateInterviewState: (next: InterviewState) => void;
   onAppendMessage: (msg: ChatMessageItem) => void;
   onApplyExternalInputs: (next: SimulationInputs, notice?: string) => void;
@@ -103,6 +115,12 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
   interviewState,
   messages,
   byokConfig,
+  proxyHealth = null,
+  proxySessionToken = null,
+  proxyTurnInfo = null,
+  proToken = null,
+  onUpdateProxySession,
+  onClearProxySession,
   onUpdateInterviewState,
   onAppendMessage,
   onApplyExternalInputs,
@@ -112,8 +130,12 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
 }) => {
   const [draft, setDraft] = useState('');
   const [isSending, setIsSending] = useState(false);
+  const [isOcrLoading, setIsOcrLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [pendingPiiTypes, setPendingPiiTypes] = useState<string[] | null>(null);
+  const [turnstileTokenInput, setTurnstileTokenInput] = useState('');
+  const [ocrPreview, setOcrPreview] = useState<OcrExtractResponse | null>(null);
+  const ocrFileInputRef = useRef<HTMLInputElement | null>(null);
   const [hasDiagnosis, setHasDiagnosis] = useState<boolean>(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
       if (extractDiagnosisSnapshot(messages[i].toolPayload)) return true;
@@ -171,6 +193,13 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
   const abortRef = useRef<AbortController | null>(null);
   const status = useMemo(() => getInterviewStatus(interviewState), [interviewState]);
   const byokReady = isByokConfigured(byokConfig);
+  const proxyAvailable = isProxyProviderAvailable(proxyHealth);
+  const onboardingExhausted =
+    !byokReady && proxyTurnInfo !== null && proxyTurnInfo.remainingTurns <= 0;
+  const chatEnabled = byokReady || (proxyAvailable && !onboardingExhausted);
+  const ocrCanRun = Boolean(
+    proxyHealth?.ocrAvailable && (byokReady || proToken || (proxySessionToken && !onboardingExhausted))
+  );
   const deferredPlan = useDeferredValue(plan);
 
   useEffect(() => {
@@ -471,9 +500,69 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
     });
   };
 
-  const sendToByok = async (text: string) => {
+  const readNestedValue = (obj: unknown, dotPath: string): unknown => {
+    let cur: unknown = obj;
+    for (const part of dotPath.split('.')) {
+      if (!cur || typeof cur !== 'object') return undefined;
+      cur = (cur as Record<string, unknown>)[part];
+    }
+    return cur;
+  };
+
+  const formatPreviewVal = (val: unknown): string => {
+    if (val === undefined || val === null) return '-';
+    if (typeof val === 'number') {
+      if (!Number.isFinite(val)) return '-';
+      if (Math.abs(val) >= 10_000) return formatKRW(val);
+      return val.toLocaleString('ko-KR');
+    }
+    if (typeof val === 'boolean') return val ? '예' : '아니오';
+    if (Array.isArray(val)) return `${val.length}건`;
+    return String(val);
+  };
+
+  const handleOcrFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || isOcrLoading) return;
+    setErrorMsg('');
+    setOcrPreview(null);
+    setIsOcrLoading(true);
+    try {
+      const result = await extractOcrCandidatePatch({
+        file,
+        currentInputs: inputs,
+        sessionToken: proxySessionToken,
+        proToken,
+        byokPassThrough: byokReady && byokConfig ? byokConfig : null,
+      });
+      setOcrPreview(result);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '이미지 OCR 추출에 실패했습니다.');
+    } finally {
+      setIsOcrLoading(false);
+    }
+  };
+
+  const handleConfirmOcrApply = () => {
+    if (!ocrPreview) return;
+    onApplyExternalInputs(
+      ocrPreview.previewInputs,
+      `✓ OCR 후보값 ${ocrPreview.changedFields.length}개 항목 반영됨`
+    );
+    onAppendMessage({
+      id: makeMsgId(),
+      role: 'assistant',
+      content: `이미지 캡처에서 확인한 ${ocrPreview.changedFields.length}개 항목을 사용자 확인 후 반영했습니다. (원본 이미지는 메모리에서 즉시 폐기됨)`,
+      isDeterministic: true,
+      createdAt: Date.now(),
+    });
+    setOcrPreview(null);
+  };
+
+  const sendChatMessage = async (text: string) => {
     if (isSending) return;
-    if (!byokConfig || !isByokConfigured(byokConfig)) {
+    if (!byokReady && (!proxyAvailable || onboardingExhausted)) {
       onOpenByokSettings();
       return;
     }
@@ -499,39 +588,75 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
       .map((m) => ({ role: m.role, content: m.content }));
 
     try {
-      const turn = await runByokChatTurn({
-        config: byokConfig,
-        history,
-        userMessage: text,
-        currentInputs: inputs,
-        interviewStatus: getInterviewStatus(runningState),
-        signal: controller.signal,
-        onPatchApplied: (nextInputs) => {
-          onApplyExternalInputs(nextInputs, '✓ AI 대화로 입력 반영됨');
-        },
-        onToolExecuted: (toolName, result, toolArgs) => {
-          const updated = advanceInterviewFromToolCall(runningState, toolName, result, toolArgs);
-          if (updated !== runningState) {
-            runningState = updated;
-            onUpdateInterviewState(runningState);
-          }
-          if (toolName === 'run_retirement_diagnosis' && result.ok && extractDiagnosisSnapshot(result.data)) {
-            setHasDiagnosis(true);
-          }
-        },
-      });
+      if (byokReady && byokConfig) {
+        const turn = await runByokChatTurn({
+          config: byokConfig,
+          history,
+          userMessage: text,
+          currentInputs: inputs,
+          interviewStatus: getInterviewStatus(runningState),
+          signal: controller.signal,
+          onPatchApplied: (nextInputs) => {
+            onApplyExternalInputs(nextInputs, '✓ AI 대화로 입력 반영됨');
+          },
+          onToolExecuted: (toolName, result, toolArgs) => {
+            const updated = advanceInterviewFromToolCall(runningState, toolName, result, toolArgs);
+            if (updated !== runningState) {
+              runningState = updated;
+              onUpdateInterviewState(runningState);
+            }
+            if (toolName === 'run_retirement_diagnosis' && result.ok && extractDiagnosisSnapshot(result.data)) {
+              setHasDiagnosis(true);
+            }
+          },
+        });
 
-      onAppendMessage({
-        id: makeMsgId(),
-        role: 'assistant',
-        content: turn.replyText,
-        toolNames: turn.toolCalls.map((c) => c.name),
-        guardrailWarnings: turn.guardrail.warnings,
-        requiredDisclaimer: turn.guardrail.requiredDisclaimer,
-        createdAt: Date.now(),
-      });
+        onAppendMessage({
+          id: makeMsgId(),
+          role: 'assistant',
+          content: turn.replyText,
+          toolNames: turn.toolCalls.map((c) => c.name),
+          guardrailWarnings: turn.guardrail.warnings,
+          requiredDisclaimer: turn.guardrail.requiredDisclaimer,
+          createdAt: Date.now(),
+        });
+      } else {
+        const turn = await runProxyChatTurn({
+          endpoint: 'onboarding',
+          history,
+          userMessage: text,
+          currentInputs: inputs,
+          sessionToken: proxySessionToken,
+          turnstileToken: turnstileTokenInput.trim() || null,
+          signal: controller.signal,
+          onSession: (info) => {
+            onUpdateProxySession?.(info);
+          },
+          onPatchApplied: (nextInputs) => {
+            onApplyExternalInputs(nextInputs, '✓ AI 온보딩 대화로 입력 반영됨');
+          },
+          onTool: (toolName) => {
+            if (toolName === 'run_retirement_diagnosis') {
+              setHasDiagnosis(true);
+            }
+          },
+        });
+
+        onAppendMessage({
+          id: makeMsgId(),
+          role: 'assistant',
+          content: turn.replyText,
+          toolNames: turn.toolCalls.map((c) => c.name),
+          guardrailWarnings: turn.guardrailWarnings,
+          requiredDisclaimer: turn.requiredDisclaimer,
+          createdAt: Date.now(),
+        });
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '대화 요청에 실패했습니다.';
+      if (msg.includes('만료된 온보딩 세션')) {
+        onClearProxySession?.();
+      }
       setErrorMsg(msg);
       onAppendMessage({
         id: makeMsgId(),
@@ -550,7 +675,7 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
     e.preventDefault();
     const text = draft.trim();
     if (!text || isSending) return;
-    if (!byokReady) {
+    if (!chatEnabled) {
       onOpenByokSettings();
       return;
     }
@@ -559,10 +684,17 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
       setPendingPiiTypes(pii.detectedTypes.map((t) => PII_TYPE_LABELS[t] ?? t));
       return;
     }
-    void sendToByok(text);
+    void sendChatMessage(text);
   };
 
   const activeQuestion = status.nextQuestion ?? TIER1_QUESTIONS[TIER1_QUESTIONS.length - 1];
+  const proxyBadgeText = byokReady
+    ? 'BYOK 직접'
+    : onboardingExhausted
+      ? '무료 온보딩 종료(슬라이더·BYOK 무료)'
+      : proxyAvailable
+        ? `무료 온보딩 ${proxyTurnInfo ? proxyTurnInfo.remainingTurns : (proxyHealth?.onboardingMaxTurns ?? 15)}/${proxyTurnInfo?.maxTurns ?? proxyHealth?.onboardingMaxTurns ?? 15}턴`
+        : '오프라인(직접 입력 가능)';
 
   return (
     <section className="ai-chat-panel" aria-label="AI 대화형 설계 온보딩">
@@ -572,6 +704,12 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
             <h2>AI 대화로 은퇴 설계하기</h2>
             <span className="ai-progress-pill" aria-live="polite">
               진행률 {status.progressPercent}%
+            </span>
+            <span
+              className={`proxy-status-pill ${byokReady || (proxyAvailable && !onboardingExhausted) ? 'is-online' : ''} ${onboardingExhausted ? 'is-exhausted' : ''}`}
+              aria-live="polite"
+            >
+              {proxyBadgeText}
             </span>
           </div>
           <p className="ai-chat-subtitle">
@@ -603,6 +741,96 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
       <div className="ai-pii-banner" role="note">
         <strong>개인정보 최소화 안내:</strong> {PII_MINIMIZATION_WARNING_KR}
       </div>
+
+      {proxyHealth?.turnstileRequired && !proxySessionToken && !byokReady && (
+        <div className="turnstile-slot" role="region" aria-label="Turnstile 봇 방지 인증">
+          <label htmlFor="nestway-turnstile-input">
+            <strong>봇 방지 인증(Turnstile) 토큰:</strong>
+          </label>
+          <input
+            id="nestway-turnstile-input"
+            type="text"
+            value={turnstileTokenInput}
+            onChange={(e) => setTurnstileTokenInput(e.target.value)}
+            placeholder="Turnstile 위젯 발급 토큰 입력 (첫 세션 생성 시 1회)"
+            autoComplete="off"
+          />
+        </div>
+      )}
+
+      <div className="ocr-toolbar-row">
+        <span>
+          국민연금·증권사 캡처 이미지 자동입력 (PNG/JPEG/WebP, 최대 5MB · 서버 메모리 추출 후 즉시 폐기)
+        </span>
+        <input
+          ref={ocrFileInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp"
+          style={{ display: 'none' }}
+          onChange={handleOcrFileChange}
+        />
+        <button
+          type="button"
+          className="btn ocr-upload-btn"
+          disabled={!ocrCanRun || isOcrLoading || isSending}
+          onClick={() => ocrFileInputRef.current?.click()}
+          title={
+            ocrCanRun
+              ? '캡처 이미지를 업로드해 후보 수치를 미리 확인합니다'
+              : '온보딩 세션 시작 후 또는 Pro/BYOK 연결 시 OCR 자동입력을 사용할 수 있습니다'
+          }
+        >
+          {isOcrLoading ? '이미지 분석 중...' : '📷 캡처 이미지 OCR'}
+        </button>
+      </div>
+
+      {ocrPreview && (
+        <div className="ocr-preview-card" role="region" aria-label="OCR 추출 결과 확인">
+          <div className="ocr-preview-head">
+            <h3>OCR 추출 후보값 확인 (자동 반영 전 검토)</h3>
+            <span className="ocr-discard-badge">
+              {ocrPreview.discardedFromMemory ? '메모리에서 원본 즉시 폐기됨' : '확인 필요'}
+            </span>
+          </div>
+          {ocrPreview.changedFields.length === 0 ? (
+            <p>변경되는 허용 항목이 감지되지 않았습니다. 직접 입력하거나 다른 캡처 이미지를 시도해 주세요.</p>
+          ) : (
+            <ul className="ocr-diff-list">
+              {ocrPreview.changedFields.map((field) => (
+                <li key={field} className="ocr-diff-item">
+                  <span>{field}</span>
+                  <span className="ocr-diff-values">
+                    {formatPreviewVal(readNestedValue(inputs, field))} →{' '}
+                    {formatPreviewVal(readNestedValue(ocrPreview.previewInputs, field))}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {ocrPreview.warnings.length > 0 && (
+            <div className="ocr-warnings" role="note">
+              <ul>
+                {ocrPreview.warnings.map((w, idx) => (
+                  <li key={idx}>{w}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <div className="ocr-preview-actions">
+            <button type="button" className="btn" onClick={() => setOcrPreview(null)}>
+              취소
+            </button>
+            <button
+              type="button"
+              className="btn ai-primary-btn"
+              disabled={ocrPreview.changedFields.length === 0}
+              onClick={handleConfirmOcrApply}
+            >
+              적용하기
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="ai-preset-strip">
         <span className="ai-strip-label">빠른 시작 프리셋 (0원 · 즉시 진단)</span>
@@ -957,7 +1185,7 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
             <button
               type="button"
               className="btn ai-danger-btn"
-              onClick={() => void sendToByok(draft.trim())}
+              onClick={() => void sendChatMessage(draft.trim())}
             >
               위험 이해 후 전송
             </button>
@@ -980,11 +1208,13 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
             if (pendingPiiTypes) setPendingPiiTypes(null);
           }}
           placeholder={
-            byokReady
+            chatEnabled
               ? '예: "은퇴 시점을 62세로 늦추고 월 생활비 400만 원으로 비교해 줘"'
-              : '자유 대화는 BYOK 키 설정 후 사용 가능합니다 (위 프리셋·7문항 입력은 키 없이 0원 동작)'
+              : onboardingExhausted
+                ? '무료 온보딩 턴이 종료되었습니다. 슬라이더·차트(0원) 또는 BYOK 키 연결을 이용해 주세요'
+                : '자유 대화는 프록시 연결 또는 BYOK 키 설정 후 사용 가능합니다 (위 프리셋·7문항 입력은 0원 동작)'
           }
-          disabled={!byokReady || isSending}
+          disabled={!chatEnabled || isSending}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
@@ -993,7 +1223,7 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
           }}
         />
         <div className="ai-composer-actions">
-          {!byokReady ? (
+          {!chatEnabled ? (
             <button type="button" className="btn ai-primary-btn" onClick={onOpenByokSettings}>
               BYOK 키 연결
             </button>

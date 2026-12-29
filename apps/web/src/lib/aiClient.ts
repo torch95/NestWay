@@ -102,6 +102,10 @@ export function scrubApiKey(text: string, apiKey: string): string {
   const variants = new Set<string>();
   variants.add(key);
   variants.add(key.replace(/ /g, '+'));
+  const jsonEscaped = JSON.stringify(key).slice(1, -1);
+  if (jsonEscaped) {
+    variants.add(jsonEscaped);
+  }
   const uriEncoded = encodeURI(key);
   if (uriEncoded) {
     variants.add(uriEncoded);
@@ -349,26 +353,27 @@ async function fetchJsonChecked(
     });
     const rawText = await res.text();
     if (!res.ok) {
-      let detail = rawText.slice(0, 240);
+      // Scrub BEFORE slicing so secrets straddling offset 240/500 cannot leak partial prefixes.
+      let detail = scrubApiKey(rawText, apiKey).slice(0, 240);
       try {
         const parsed: unknown = JSON.parse(rawText);
         if (isPlainRecord(parsed)) {
           if (typeof parsed.error === 'string') {
-            detail = parsed.error;
+            detail = scrubApiKey(parsed.error, apiKey).slice(0, 500);
           } else if (
             isPlainRecord(parsed.error) &&
             parsed.error.message !== undefined &&
             parsed.error.message !== null
           ) {
             if (typeof parsed.error.message === 'string' && parsed.error.message) {
-              detail = parsed.error.message;
+              detail = scrubApiKey(parsed.error.message, apiKey).slice(0, 500);
             } else if (typeof parsed.error.message !== 'string') {
-              detail = JSON.stringify(parsed.error.message);
+              detail = scrubApiKey(JSON.stringify(parsed.error.message), apiKey).slice(0, 500);
             }
           }
         }
       } catch {
-        // use truncated plain text
+        // use scrubbed truncated plain text
       }
       throw new Error(`API 오류 (${res.status}): ${scrubApiKey(detail, apiKey)}`);
     }
@@ -934,3 +939,451 @@ export function advanceInterviewFromToolCall(
 
   return baseState;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 3 Proxy SSE & In-Memory OCR Client Helpers
+// ---------------------------------------------------------------------------
+
+export const OCR_MAX_BYTES = 5 * 1024 * 1024;
+export const OCR_ALLOWED_MIMES = ['image/png', 'image/jpeg', 'image/webp'] as const;
+export type AllowedOcrMime = (typeof OCR_ALLOWED_MIMES)[number];
+
+export interface ProxyHealth {
+  status: string;
+  onboardingMaxTurns: number;
+  providersConfigured: {
+    gemini: boolean;
+    openai: boolean;
+    anthropic: boolean;
+  };
+  ocrAvailable: boolean;
+  turnstileRequired: boolean;
+  devMode: boolean;
+}
+
+export interface ProxyTurnInfo {
+  token: string;
+  turn: number;
+  remainingTurns: number;
+  maxTurns: number;
+}
+
+export interface ProxySseEvent {
+  event: string;
+  data: unknown;
+}
+
+export interface ProxyChatTurnParams {
+  endpoint: 'onboarding' | 'copilot';
+  history: readonly SimpleChatTurn[];
+  userMessage: string;
+  currentInputs: SimulationInputs;
+  sessionToken?: string | null;
+  turnstileToken?: string | null;
+  proToken?: string | null;
+  byokPassThrough?: ByokConfig | null;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  onSession?: (info: ProxyTurnInfo) => void;
+  onMeta?: (meta: { modelTier?: string; provider?: string; model?: string }) => void;
+  onTool?: (name: string, ok: boolean) => void;
+  onPatchApplied?: (nextInputs: SimulationInputs, changedFields: string[], warnings: string[]) => void;
+  onDelta?: (text: string) => void;
+}
+
+export interface ProxyChatTurnResult {
+  replyText: string;
+  toolCalls: Array<{ name: string; ok: boolean }>;
+  guardrailWarnings: string[];
+  requiredDisclaimer?: string;
+  latestInputs: SimulationInputs;
+  session?: ProxyTurnInfo;
+  modelTier?: string;
+  provider?: string;
+  model?: string;
+}
+
+export interface OcrExtractResponse {
+  candidatePatch: Record<string, Record<string, unknown>>;
+  previewInputs: SimulationInputs;
+  changedFields: string[];
+  warnings: string[];
+  requiresUserConfirmation: boolean;
+  discardedFromMemory: boolean;
+  provider?: string;
+  model?: string;
+}
+
+/**
+ * Pure SSE frame parser handling arbitrary chunk splits and CRLF line endings.
+ */
+export function createSseParser(onEvent: (ev: ProxySseEvent) => void): {
+  push: (chunk: string) => void;
+  flush: () => void;
+} {
+  let buffer = '';
+
+  const dispatchBlock = (block: string) => {
+    const normalized = block.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const line of normalized.split('\n')) {
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim() || 'message';
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const rawData = dataLines.join('\n');
+    let parsed: unknown = rawData;
+    try {
+      parsed = JSON.parse(rawData);
+    } catch {
+      // keep raw string
+    }
+    onEvent({ event: eventName, data: parsed });
+  };
+
+  return {
+    push(chunk: string) {
+      buffer += chunk.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      let sepIdx = buffer.indexOf('\n\n');
+      while (sepIdx !== -1) {
+        const block = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        if (block.trim()) dispatchBlock(block);
+        sepIdx = buffer.indexOf('\n\n');
+      }
+    },
+    flush() {
+      if (buffer.trim()) {
+        dispatchBlock(buffer);
+      }
+      buffer = '';
+    },
+  };
+}
+
+export async function consumeSseStream(
+  body: ReadableStream<Uint8Array>,
+  onEvent: (ev: ProxySseEvent) => void
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  const parser = createSseParser(onEvent);
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        parser.push(decoder.decode(value, { stream: true }));
+      }
+    }
+    const tail = decoder.decode();
+    if (tail) parser.push(tail);
+    parser.flush();
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export function isProxyProviderAvailable(health: ProxyHealth | null | undefined): boolean {
+  if (!health || health.status !== 'ok') return false;
+  return Boolean(
+    health.providersConfigured?.gemini ||
+      health.providersConfigured?.openai ||
+      health.providersConfigured?.anthropic
+  );
+}
+
+export async function fetchProxyHealth(
+  signal?: AbortSignal,
+  fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis)
+): Promise<ProxyHealth | null> {
+  const link = createAbortLink(signal, 5_000);
+  try {
+    const res = await fetchImpl('/api/ai/health', {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: link.signal,
+    });
+    if (!res.ok) return null;
+    const data: unknown = await res.json();
+    if (!isPlainRecord(data) || data.status !== 'ok') return null;
+    const providers = isPlainRecord(data.providersConfigured) ? data.providersConfigured : {};
+    return {
+      status: 'ok',
+      onboardingMaxTurns:
+        typeof data.onboardingMaxTurns === 'number' ? data.onboardingMaxTurns : 15,
+      providersConfigured: {
+        gemini: Boolean(providers.gemini),
+        openai: Boolean(providers.openai),
+        anthropic: Boolean(providers.anthropic),
+      },
+      ocrAvailable: Boolean(data.ocrAvailable),
+      turnstileRequired: Boolean(data.turnstileRequired),
+      devMode: Boolean(data.devMode),
+    };
+  } catch {
+    return null;
+  } finally {
+    link.cleanup();
+  }
+}
+
+export async function runProxyChatTurn(params: ProxyChatTurnParams): Promise<ProxyChatTurnResult> {
+  const timeoutMs = params.timeoutMs ?? AI_REQUEST_TIMEOUT_MS;
+  const fetchImpl = params.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const url = params.endpoint === 'onboarding' ? '/api/ai/onboarding' : '/api/ai/copilot';
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  };
+  if (params.endpoint === 'onboarding' && params.sessionToken) {
+    headers['X-NestWay-Session'] = params.sessionToken;
+  }
+  if (params.endpoint === 'onboarding' && params.turnstileToken && !params.sessionToken) {
+    headers['X-NestWay-Turnstile-Token'] = params.turnstileToken.trim();
+  }
+  if (params.endpoint === 'copilot' && params.proToken) {
+    headers['X-NestWay-Pro-Token'] = params.proToken.trim();
+  }
+  const byokKey = params.byokPassThrough?.apiKey ?? '';
+  if (params.endpoint === 'copilot' && params.byokPassThrough) {
+    headers['X-NestWay-BYOK-Provider'] = params.byokPassThrough.provider;
+    headers['X-NestWay-BYOK-Key'] = validateApiKey(params.byokPassThrough.apiKey);
+    if (params.byokPassThrough.model) {
+      headers['X-NestWay-BYOK-Model'] = validateModelName(params.byokPassThrough.model);
+    }
+  }
+
+  const link = createAbortLink(params.signal, timeoutMs);
+  try {
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        userMessage: params.userMessage,
+        history: params.history,
+        currentInputs: params.currentInputs,
+      }),
+      signal: link.signal,
+    });
+
+    if (!res.ok) {
+      const rawText = await res.text();
+      let msg = scrubApiKey(rawText, byokKey).slice(0, 240);
+      try {
+        const parsed: unknown = JSON.parse(rawText);
+        if (isPlainRecord(parsed) && typeof parsed.message === 'string') {
+          msg = scrubApiKey(parsed.message, byokKey).slice(0, 500);
+        }
+      } catch {
+        // keep scrubbed text slice
+      }
+      throw new Error(msg || `프록시 요청 오류 (${res.status})`);
+    }
+
+    if (!res.body) {
+      throw new Error('SSE 응답 스트림을 열 수 없습니다.');
+    }
+
+    let replyAcc = '';
+    let doneReply = '';
+    let guardrailWarnings: string[] = [];
+    let requiredDisclaimer: string | undefined;
+    let latestInputs = params.currentInputs;
+    const toolCalls: Array<{ name: string; ok: boolean }> = [];
+    let sessionInfo: ProxyTurnInfo | undefined;
+    let modelTier: string | undefined;
+    let provider: string | undefined;
+    let model: string | undefined;
+    let streamError: string | null = null;
+
+    await consumeSseStream(res.body, (ev) => {
+      if (!isPlainRecord(ev.data)) return;
+      if (ev.event === 'session') {
+        const info: ProxyTurnInfo = {
+          token: typeof ev.data.token === 'string' ? ev.data.token : '',
+          turn: typeof ev.data.turn === 'number' ? ev.data.turn : 0,
+          remainingTurns:
+            typeof ev.data.remainingTurns === 'number' ? ev.data.remainingTurns : 0,
+          maxTurns: typeof ev.data.maxTurns === 'number' ? ev.data.maxTurns : 15,
+        };
+        if (info.token) {
+          sessionInfo = info;
+          params.onSession?.(info);
+        }
+      } else if (ev.event === 'meta') {
+        modelTier = typeof ev.data.modelTier === 'string' ? ev.data.modelTier : undefined;
+        provider = typeof ev.data.provider === 'string' ? ev.data.provider : undefined;
+        model = typeof ev.data.model === 'string' ? ev.data.model : undefined;
+        params.onMeta?.({ modelTier, provider, model });
+      } else if (ev.event === 'tool') {
+        const name = typeof ev.data.name === 'string' ? ev.data.name : '';
+        const ok = Boolean(ev.data.ok);
+        toolCalls.push({ name, ok });
+        params.onTool?.(name, ok);
+      } else if (ev.event === 'patch') {
+        const nextInputs = ev.data.inputs as SimulationInputs | undefined;
+        const changedFields = Array.isArray(ev.data.changedFields)
+          ? (ev.data.changedFields as string[])
+          : [];
+        const warnings = Array.isArray(ev.data.warnings) ? (ev.data.warnings as string[]) : [];
+        if (nextInputs && typeof nextInputs === 'object') {
+          latestInputs = nextInputs;
+          params.onPatchApplied?.(nextInputs, changedFields, warnings);
+        }
+      } else if (ev.event === 'delta') {
+        if (typeof ev.data.text === 'string') {
+          replyAcc += ev.data.text;
+          params.onDelta?.(ev.data.text);
+        }
+      } else if (ev.event === 'done') {
+        if (typeof ev.data.reply === 'string') doneReply = ev.data.reply;
+        if (Array.isArray(ev.data.guardrailWarnings)) {
+          guardrailWarnings = ev.data.guardrailWarnings.filter(
+            (w): w is string => typeof w === 'string'
+          );
+        }
+        if (typeof ev.data.requiredDisclaimer === 'string') {
+          requiredDisclaimer = ev.data.requiredDisclaimer;
+        }
+        if (isPlainRecord(ev.data.latestInputs)) {
+          latestInputs = ev.data.latestInputs as unknown as SimulationInputs;
+        }
+      } else if (ev.event === 'error') {
+        const msg =
+          typeof ev.data.message === 'string'
+            ? scrubApiKey(ev.data.message, byokKey).slice(0, 500)
+            : '스트리밍 중 오류가 발생했습니다.';
+        streamError = msg;
+      }
+    });
+
+    if (streamError) {
+      throw new Error(streamError);
+    }
+
+    return {
+      replyText: scrubApiKey(doneReply || replyAcc, byokKey),
+      toolCalls,
+      guardrailWarnings,
+      requiredDisclaimer,
+      latestInputs,
+      session: sessionInfo,
+      modelTier,
+      provider,
+      model,
+    };
+  } catch (err) {
+    if (link.didTimeout()) {
+      throw new Error(`AI 응답 시간(${Math.round(timeoutMs / 1000)}초)이 초과되었습니다.`);
+    }
+    if (params.signal?.aborted) {
+      throw new Error('요청이 사용자에 의해 취소되었습니다.');
+    }
+    const msg = err instanceof Error ? err.message : '프록시 네트워크 오류가 발생했습니다.';
+    throw new Error(scrubApiKey(msg, byokKey));
+  } finally {
+    link.cleanup();
+  }
+}
+
+export function validateOcrFile(file: { type: string; size: number }):
+  | { ok: true; mimeType: AllowedOcrMime }
+  | { ok: false; error: string } {
+  const mime = file.type.split(';')[0].trim().toLowerCase();
+  if (!(OCR_ALLOWED_MIMES as readonly string[]).includes(mime)) {
+    return { ok: false, error: 'PNG, JPEG, WebP 이미지 파일만 업로드할 수 있습니다.' };
+  }
+  if (file.size <= 0) {
+    return { ok: false, error: '빈 이미지 파일입니다.' };
+  }
+  if (file.size > OCR_MAX_BYTES) {
+    return { ok: false, error: '이미지 크기가 5MB 제한을 초과했습니다.' };
+  }
+  return { ok: true, mimeType: mime as AllowedOcrMime };
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+export async function extractOcrCandidatePatch(params: {
+  file: File;
+  currentInputs: SimulationInputs;
+  sessionToken?: string | null;
+  proToken?: string | null;
+  byokPassThrough?: ByokConfig | null;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}): Promise<OcrExtractResponse> {
+  const validation = validateOcrFile(params.file);
+  if (!validation.ok) {
+    throw new Error(validation.error);
+  }
+  const fetchImpl = params.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (params.sessionToken) headers['X-NestWay-Session'] = params.sessionToken;
+  if (params.proToken) headers['X-NestWay-Pro-Token'] = params.proToken;
+  const byokKey = params.byokPassThrough?.apiKey ?? '';
+  if (params.byokPassThrough) {
+    headers['X-NestWay-BYOK-Provider'] = params.byokPassThrough.provider;
+    headers['X-NestWay-BYOK-Key'] = validateApiKey(params.byokPassThrough.apiKey);
+    if (params.byokPassThrough.model) {
+      headers['X-NestWay-BYOK-Model'] = validateModelName(params.byokPassThrough.model);
+    }
+  }
+
+  const rawBuffer = await params.file.arrayBuffer();
+  const imageBase64 = arrayBufferToBase64(rawBuffer);
+  // Zero local ArrayBuffer view best-effort once base64 encoded.
+  new Uint8Array(rawBuffer).fill(0);
+
+  const link = createAbortLink(params.signal, AI_REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetchImpl('/api/ocr/extract', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        imageBase64,
+        mimeType: validation.mimeType,
+        currentInputs: params.currentInputs,
+      }),
+      signal: link.signal,
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      let msg = scrubApiKey(rawText, byokKey).slice(0, 240);
+      try {
+        const parsed: unknown = JSON.parse(rawText);
+        if (isPlainRecord(parsed) && typeof parsed.message === 'string') {
+          msg = scrubApiKey(parsed.message, byokKey).slice(0, 500);
+        }
+      } catch {
+        // keep scrubbed text
+      }
+      throw new Error(msg || `OCR 요청 오류 (${res.status})`);
+    }
+    const parsed: unknown = JSON.parse(rawText);
+    if (!isPlainRecord(parsed)) {
+      throw new Error('OCR 응답 형식이 올바르지 않습니다.');
+    }
+    return parsed as unknown as OcrExtractResponse;
+  } finally {
+    link.cleanup();
+  }
+}
+

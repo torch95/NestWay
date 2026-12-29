@@ -12,8 +12,19 @@ import {
   type SimulationInputs,
 } from '@nestway/engine';
 import { buildScenarioFilename, parseScenarioJson, serializeScenario } from '@nestway/engine';
-import type { ChatMessageItem } from './lib/aiClient';
+import {
+  type ChatMessageItem,
+  type ProxyHealth,
+  type ProxyTurnInfo,
+  fetchProxyHealth,
+} from './lib/aiClient';
 import { type ByokConfig, loadByokConfig } from './lib/byokStorage';
+import {
+  clearProxySessionToken,
+  loadProToken,
+  loadProxySessionToken,
+  saveProxySessionToken,
+} from './lib/proxyStorage';
 
 const THEME_KEY = 'retire_opt_theme_v1';
 const LOCAL_INPUTS_KEY = 'retire_opt_inputs_v1';
@@ -46,6 +57,12 @@ export const App: React.FC = () => {
   const [copilotOpen, setCopilotOpen] = useState<boolean>(false);
   const [byokModalOpen, setByokModalOpen] = useState<boolean>(false);
   const [byokConfig, setByokConfig] = useState<ByokConfig | null>(() => loadByokConfig());
+  const [proxyHealth, setProxyHealth] = useState<ProxyHealth | null>(null);
+  const [proxySessionToken, setProxySessionToken] = useState<string | null>(() =>
+    loadProxySessionToken()
+  );
+  const [proxyTurnInfo, setProxyTurnInfo] = useState<ProxyTurnInfo | null>(null);
+  const [proToken] = useState<string | null>(() => loadProToken());
   const [interviewState, setInterviewState] = useState<InterviewState>(() => createInterviewState());
   const [chatMessages, setChatMessages] = useState<ChatMessageItem[]>([]);
   const noticeTimerRef = useRef<number | null>(null);
@@ -130,6 +147,26 @@ export const App: React.FC = () => {
 
   const handleAppendMessage = useCallback((msg: ChatMessageItem) => {
     setChatMessages((prev) => [...prev, msg]);
+  }, []);
+
+  const handleUpdateProxySession = useCallback((info: ProxyTurnInfo) => {
+    setProxySessionToken(info.token);
+    setProxyTurnInfo(info);
+    saveProxySessionToken(info.token);
+  }, []);
+
+  const handleClearProxySession = useCallback(() => {
+    setProxySessionToken(null);
+    setProxyTurnInfo(null);
+    clearProxySessionToken();
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchProxyHealth(controller.signal).then((health) => {
+      if (!controller.signal.aborted) setProxyHealth(health);
+    });
+    return () => controller.abort();
   }, []);
 
   const closeCopilot = useCallback(() => setCopilotOpen(false), []);
@@ -347,6 +384,12 @@ export const App: React.FC = () => {
                     interviewState={interviewState}
                     messages={chatMessages}
                     byokConfig={byokConfig}
+                    proxyHealth={proxyHealth}
+                    proxySessionToken={proxySessionToken}
+                    proxyTurnInfo={proxyTurnInfo}
+                    proToken={proToken}
+                    onUpdateProxySession={handleUpdateProxySession}
+                    onClearProxySession={handleClearProxySession}
                     onUpdateInterviewState={setInterviewState}
                     onAppendMessage={handleAppendMessage}
                     onApplyExternalInputs={applyExternalInputs}
@@ -433,6 +476,8 @@ export const App: React.FC = () => {
         interviewState={interviewState}
         messages={chatMessages}
         byokConfig={byokConfig}
+        proxyHealth={proxyHealth}
+        proToken={proToken}
         byokModalOpen={byokModalOpen}
         onClose={closeCopilot}
         onApplyExternalInputs={applyExternalInputs}

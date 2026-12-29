@@ -21,6 +21,11 @@ if [ ! -f packages/skill/dist/cli.mjs ] || [ ! -f packages/skill/dist/mcp.mjs ];
     echo "[FAIL] build @nestway/skill"; fail=1
   fi
 fi
+if "$NODE" apps/web/api/scripts/build.mjs; then
+  echo "[PASS] build apps/web/api"
+else
+  echo "[FAIL] build apps/web/api"; fail=1
+fi
 for f in test/*.test.ts; do
   name=$(basename "$f" .test.ts)
   if "$ESBUILD" "$f" --bundle --platform=node --target=node20 --log-level=warning --outfile="$OUT/$name.cjs" \
@@ -34,6 +39,8 @@ if "$NODE" node_modules/typescript/bin/tsc --noEmit; then echo "[PASS] tsc --noE
 if "$NODE" node_modules/typescript/bin/tsc -p packages/engine/tsconfig.json --noEmit; then echo "[PASS] tsc engine --noEmit"; else echo "[FAIL] tsc engine"; fail=1; fi
 if "$NODE" node_modules/typescript/bin/tsc -p packages/agent/tsconfig.json --noEmit; then echo "[PASS] tsc agent --noEmit"; else echo "[FAIL] tsc agent"; fail=1; fi
 if "$NODE" node_modules/typescript/bin/tsc -p packages/skill/tsconfig.json --noEmit; then echo "[PASS] tsc skill --noEmit"; else echo "[FAIL] tsc skill"; fail=1; fi
+if "$NODE" node_modules/typescript/bin/tsc -p apps/web/api/tsconfig.json --noEmit; then echo "[PASS] tsc api --noEmit"; else echo "[FAIL] tsc api"; fail=1; fi
+if "$NODE" node_modules/typescript/bin/tsc -p apps/web/api/tsconfig.test.json --noEmit; then echo "[PASS] tsc api test --noEmit"; else echo "[FAIL] tsc api test"; fail=1; fi
 if py_out=$(PYTHONPATH=apps/web python3 -m unittest discover tests 2>&1); then
   echo "$py_out" | tail -n 3; echo "[PASS] python unittest"
 else

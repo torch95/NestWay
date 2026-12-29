@@ -20,5 +20,6 @@
       "@nestway/agent": ["./packages/agent/src/index.ts"]
     }
   },
-  "include": ["packages/engine/src", "packages/agent/src", "apps/web/src", "test"]
+  "include": ["packages/engine/src", "packages/agent/src", "apps/web/src", "test"],
+  "exclude": ["test/phase3Api.test.ts"]
 }

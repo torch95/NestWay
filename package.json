@@ -11,11 +11,13 @@
   "scripts": {
     "dev": "npm run dev -w @nestway/web",
     "build": "npm run build -w @nestway/web",
+    "build:api": "node apps/web/api/scripts/build.mjs",
+    "dev:api": "node apps/web/api/dist/server.mjs",
     "build:skill": "npm run build -w @nestway/skill",
     "eval:skill": "npm run eval -w @nestway/skill",
     "start": "python3 apps/web/server.py",
     "test": "bash scripts/run_tests.sh",
-    "typecheck": "tsc --noEmit && tsc -p packages/engine/tsconfig.json --noEmit && tsc -p packages/agent/tsconfig.json --noEmit && tsc -p packages/skill/tsconfig.json --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p packages/engine/tsconfig.json --noEmit && tsc -p packages/agent/tsconfig.json --noEmit && tsc -p packages/skill/tsconfig.json --noEmit && tsc -p apps/web/api/tsconfig.json --noEmit && tsc -p apps/web/api/tsconfig.test.json --noEmit"
   },
   "devDependencies": {
     "@types/react": "^19.0.0",

@@ -8,11 +8,14 @@ import {
 import type { SimulationInputs } from '@nestway/engine';
 import {
   type ChatMessageItem,
+  type ProxyHealth,
   type QuickActionId,
   advanceInterviewFromToolCall,
   checkUserInputPii,
+  isProxyProviderAvailable,
   runByokChatTurn,
   runDeterministicQuickAction,
+  runProxyChatTurn,
 } from '../lib/aiClient';
 import {
   BYOK_PROVIDER_LABELS,
@@ -26,6 +29,8 @@ export interface CopilotDrawerProps {
   interviewState: InterviewState;
   messages: ChatMessageItem[];
   byokConfig: ByokConfig | null;
+  proxyHealth?: ProxyHealth | null;
+  proToken?: string | null;
   byokModalOpen?: boolean;
   onClose: () => void;
   onApplyExternalInputs: (next: SimulationInputs, notice?: string) => void;
@@ -60,6 +65,8 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
   interviewState,
   messages,
   byokConfig,
+  proxyHealth = null,
+  proToken = null,
   byokModalOpen = false,
   onClose,
   onApplyExternalInputs,
@@ -85,6 +92,8 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
   byokModalOpenRef.current = byokModalOpen;
 
   const byokReady = isByokConfigured(byokConfig);
+  const proProxyReady = Boolean(proToken && isProxyProviderAvailable(proxyHealth));
+  const chatReady = byokReady || proProxyReady;
 
   useEffect(() => {
     if (!open) return;
@@ -157,9 +166,9 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
     });
   };
 
-  const sendToByok = async (text: string) => {
+  const sendChatMessage = async (text: string) => {
     if (isSending) return;
-    if (!byokConfig || !isByokConfigured(byokConfig)) {
+    if (!byokReady && !proProxyReady) {
       onOpenByokSettings();
       return;
     }
@@ -184,33 +193,56 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
       .map((m) => ({ role: m.role, content: m.content }));
 
     try {
-      const turn = await runByokChatTurn({
-        config: byokConfig,
-        history,
-        userMessage: text,
-        currentInputs: inputs,
-        interviewStatus: getInterviewStatus(runningState),
-        signal: controller.signal,
-        onPatchApplied: (nextInputs) => {
-          onApplyExternalInputs(nextInputs, '✓ 코파일럿이 입력값을 업데이트했습니다');
-        },
-        onToolExecuted: (toolName, result, toolArgs) => {
-          const updated = advanceInterviewFromToolCall(runningState, toolName, result, toolArgs);
-          if (updated !== runningState) {
-            runningState = updated;
-            onUpdateInterviewState?.(updated);
-          }
-        },
-      });
-      onAppendMessage({
-        id: makeMsgId(),
-        role: 'assistant',
-        content: turn.replyText,
-        toolNames: turn.toolCalls.map((c) => c.name),
-        guardrailWarnings: turn.guardrail.warnings,
-        requiredDisclaimer: turn.guardrail.requiredDisclaimer,
-        createdAt: Date.now(),
-      });
+      if (byokReady && byokConfig) {
+        const turn = await runByokChatTurn({
+          config: byokConfig,
+          history,
+          userMessage: text,
+          currentInputs: inputs,
+          interviewStatus: getInterviewStatus(runningState),
+          signal: controller.signal,
+          onPatchApplied: (nextInputs) => {
+            onApplyExternalInputs(nextInputs, '✓ 코파일럿이 입력값을 업데이트했습니다');
+          },
+          onToolExecuted: (toolName, result, toolArgs) => {
+            const updated = advanceInterviewFromToolCall(runningState, toolName, result, toolArgs);
+            if (updated !== runningState) {
+              runningState = updated;
+              onUpdateInterviewState?.(updated);
+            }
+          },
+        });
+        onAppendMessage({
+          id: makeMsgId(),
+          role: 'assistant',
+          content: turn.replyText,
+          toolNames: turn.toolCalls.map((c) => c.name),
+          guardrailWarnings: turn.guardrail.warnings,
+          requiredDisclaimer: turn.guardrail.requiredDisclaimer,
+          createdAt: Date.now(),
+        });
+      } else {
+        const turn = await runProxyChatTurn({
+          endpoint: 'copilot',
+          history,
+          userMessage: text,
+          currentInputs: inputs,
+          proToken,
+          signal: controller.signal,
+          onPatchApplied: (nextInputs) => {
+            onApplyExternalInputs(nextInputs, '✓ Pro 코파일럿이 입력값을 업데이트했습니다');
+          },
+        });
+        onAppendMessage({
+          id: makeMsgId(),
+          role: 'assistant',
+          content: turn.replyText,
+          toolNames: turn.toolCalls.map((c) => c.name),
+          guardrailWarnings: turn.guardrailWarnings,
+          requiredDisclaimer: turn.requiredDisclaimer,
+          createdAt: Date.now(),
+        });
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '요청에 실패했습니다.';
       setErrorMsg(msg);
@@ -231,7 +263,7 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
     e.preventDefault();
     const text = draft.trim();
     if (!text || isSending) return;
-    if (!byokReady) {
+    if (!chatReady) {
       onOpenByokSettings();
       return;
     }
@@ -240,7 +272,7 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
       setPendingPiiTypes(pii.detectedTypes.map((t) => PII_TYPE_LABELS[t] ?? t));
       return;
     }
-    void sendToByok(text);
+    void sendChatMessage(text);
   };
 
   return (
@@ -272,7 +304,7 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
               onClick={onOpenByokSettings}
               aria-label="BYOK API 키 설정 열기"
             >
-              {byokReady ? '🔑 연결됨' : '🔑 키 설정'}
+              {byokReady ? '🔑 BYOK 연결' : proProxyReady ? '✨ Pro 프록시' : '🔑 키 설정'}
             </button>
             <button
               ref={closeBtnRef}
@@ -329,7 +361,9 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
                 위 빠른 점검 칩으로 현재 조건을 즉시 진단하거나,{' '}
                 {byokReady
                   ? `${BYOK_PROVIDER_LABELS[byokConfig!.provider]}로 자유 질문을 입력하세요.`
-                  : 'BYOK 키를 연결해 자연어 상담을 시작하세요.'}
+                  : proProxyReady
+                    ? 'Pro 무제한 프록시 코파일럿이 활성화되었습니다.'
+                    : 'BYOK 키 또는 Pro 토큰을 연결해 자연어 상담을 시작하세요.'}
               </p>
             ) : (
               messages.map((msg) => (
@@ -373,7 +407,7 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
                 <button
                   type="button"
                   className="btn ai-danger-btn"
-                  onClick={() => void sendToByok(draft.trim())}
+                  onClick={() => void sendChatMessage(draft.trim())}
                 >
                   전송
                 </button>
@@ -397,11 +431,11 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
               if (pendingPiiTypes) setPendingPiiTypes(null);
             }}
             placeholder={
-              byokReady
+              chatReady
                 ? '현재 입력값 기준으로 질문하거나 수정을 요청하세요...'
-                : 'BYOK 키 설정 후 자유 질문이 활성화됩니다'
+                : 'BYOK 키 설정 또는 Pro 토큰 연결 후 자유 질문이 활성화됩니다'
             }
-            disabled={!byokReady || isSending}
+            disabled={!chatReady || isSending}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
@@ -411,7 +445,7 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
           />
           <div className="copilot-composer-row">
             <span className="copilot-disclaimer-short">참고 시뮬레이션 · 비자문</span>
-            {!byokReady ? (
+            {!chatReady ? (
               <button type="button" className="btn ai-primary-btn" onClick={onOpenByokSettings}>
                 키 연결
               </button>
