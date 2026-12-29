@@ -15,6 +15,10 @@ import type { SelectedModelRoute } from './router';
 import { scrubSecret } from './security';
 
 export const MAX_TOOL_ROUNDS = 6;
+const MAX_UPSTREAM_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_OCR_CANDIDATE_SCANS = 64;
+const MAX_OCR_TOTAL_SCAN_CHARS = 256_000;
+const MAX_OCR_COLLECTED_SPANS = 256;
 
 export interface SimpleChatTurn {
   role: 'user' | 'assistant';
@@ -147,6 +151,63 @@ function createAbortLink(outerSignal: AbortSignal | undefined, timeoutMs: number
   };
 }
 
+async function readResponseTextLimited(
+  res: {
+    headers?: { get?(name: string): string | null };
+    body?: {
+      cancel?(): Promise<void>;
+      getReader?(): {
+        read(): Promise<{ done: boolean; value?: Uint8Array }>;
+        cancel(): Promise<void>;
+        releaseLock(): void;
+      };
+    } | null;
+    text(): Promise<string>;
+  },
+  maxBytes: number
+): Promise<string> {
+  const declaredRaw = res.headers?.get?.('content-length');
+  if (declaredRaw) {
+    const declared = Number(declaredRaw);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new Error(
+        `UPSTREAM_RESPONSE_TOO_LARGE: AI 응답 크기가 허용 한도(${maxBytes} bytes)를 초과했습니다.`
+      );
+    }
+  }
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(
+            `UPSTREAM_RESPONSE_TOO_LARGE: AI 응답 크기가 허용 한도(${maxBytes} bytes)를 초과했습니다.`
+          );
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, totalBytes).toString('utf8');
+  }
+  const rawText = await res.text();
+  if (Buffer.byteLength(rawText, 'utf8') > maxBytes) {
+    throw new Error(
+      `UPSTREAM_RESPONSE_TOO_LARGE: AI 응답 크기가 허용 한도(${maxBytes} bytes)를 초과했습니다.`
+    );
+  }
+  return rawText;
+}
+
 async function fetchJsonChecked(
   url: string,
   headers: Record<string, string>,
@@ -164,7 +225,7 @@ async function fetchJsonChecked(
       body: JSON.stringify(body),
       signal: link.signal,
     });
-    const rawText = await res.text();
+    const rawText = await readResponseTextLimited(res, MAX_UPSTREAM_RESPONSE_BYTES);
     if (!res.ok) {
       // Scrub BEFORE slicing so secrets straddling offset 240/500 can never leak.
       let detail = scrubSecret(rawText, secret).slice(0, 240);
@@ -554,9 +615,19 @@ const OCR_SYSTEM_PROMPT = [
   '- corporate: executiveCount, executiveSalaryMonthly, annualFixedMaintenanceFee',
 ].join('\n');
 
-function extractBalancedJsonObjectFrom(text: string, start: number): string | null {
-  if (start < 0 || text[start] !== '{') return null;
-  let depth = 0;
+interface BraceScanResult {
+  balanced: string | null;
+  unclosedInString: boolean;
+  innerSpans: Array<[number, number]>;
+  scannedChars: number;
+}
+
+function scanBalancedJsonObjectFrom(text: string, start: number): BraceScanResult {
+  if (start < 0 || text[start] !== '{') {
+    return { balanced: null, unclosedInString: false, innerSpans: [], scannedChars: 0 };
+  }
+  const stack: number[] = [];
+  const innerSpans: Array<[number, number]> = [];
   let inString = false;
   let escaped = false;
   for (let i = start; i < text.length; i++) {
@@ -574,15 +645,30 @@ function extractBalancedJsonObjectFrom(text: string, start: number): string | nu
     if (ch === '"') {
       inString = true;
     } else if (ch === '{') {
-      depth += 1;
+      stack.push(i);
     } else if (ch === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        return text.slice(start, i + 1);
+      if (stack.length > 0) {
+        const openIdx = stack.pop()!;
+        if (stack.length === 0) {
+          return {
+            balanced: text.slice(start, i + 1),
+            unclosedInString: false,
+            innerSpans,
+            scannedChars: i - start + 1,
+          };
+        }
+        if (innerSpans.length < MAX_OCR_COLLECTED_SPANS) {
+          innerSpans.push([openIdx, i + 1]);
+        }
       }
     }
   }
-  return null;
+  return {
+    balanced: null,
+    unclosedInString: inString,
+    innerSpans,
+    scannedChars: text.length - start,
+  };
 }
 
 function tryParseJsonRecord(candidate: string): Record<string, unknown> | null {
@@ -603,13 +689,33 @@ function extractJsonObjectFromText(text: string): Record<string, unknown> {
   const direct = tryParseJsonRecord(trimmed);
   if (direct) return direct;
   let cursor = 0;
-  while (cursor < trimmed.length) {
+  let scans = 0;
+  let totalScannedChars = 0;
+  while (
+    cursor < trimmed.length &&
+    scans < MAX_OCR_CANDIDATE_SCANS &&
+    totalScannedChars < MAX_OCR_TOTAL_SCAN_CHARS
+  ) {
     const start = trimmed.indexOf('{', cursor);
     if (start === -1) break;
-    const balanced = extractBalancedJsonObjectFrom(trimmed, start);
-    if (balanced) {
-      const fromBalanced = tryParseJsonRecord(balanced);
+    scans += 1;
+    const scan = scanBalancedJsonObjectFrom(trimmed, start);
+    totalScannedChars += scan.scannedChars;
+    if (scan.balanced) {
+      const fromBalanced = tryParseJsonRecord(scan.balanced);
       if (fromBalanced) return fromBalanced;
+    } else if (!scan.unclosedInString) {
+      // Proven no outer closing brace after `start` (outside strings); test collected
+      // nested balanced spans in ascending start order (outermost first) and stop rescanning.
+      const spans = scan.innerSpans.sort((a, b) => a[0] - b[0]);
+      let spanAttempts = 0;
+      for (const [spanStart, spanEnd] of spans) {
+        if (spanAttempts >= MAX_OCR_CANDIDATE_SCANS) break;
+        spanAttempts += 1;
+        const fromInner = tryParseJsonRecord(trimmed.slice(spanStart, spanEnd));
+        if (fromInner) return fromInner;
+      }
+      break;
     }
     cursor = start + 1;
   }

@@ -1709,6 +1709,341 @@ async function main() {
     );
   });
 
+  await test('R4 regression: OCR JSON scan bounded on 30k unclosed braces & oversized upstream rejected', async () => {
+    // 1. 30,000 unclosed '{' completes in < 50ms and throws clean invalid JSON error
+    const ocrManyBraces = createDefaultOcrAdapter((async () =>
+      ({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            content: [{ type: 'text', text: '{'.repeat(30_000) }],
+          }),
+      }) as Response) as typeof fetch);
+    const t0 = performance.now();
+    await assert.rejects(
+      () =>
+        ocrManyBraces.extract({
+          route: { provider: 'anthropic', model: 'claude-haiku-4-5', apiKey: 'sk-ant-test', tier: 'fast', usingByok: true },
+          imageBuffer: Buffer.from(VALID_PNG),
+          mimeType: 'image/png',
+          timeoutMs: 5000,
+        }),
+      /유효한 JSON 객체 형식/
+    );
+    const elapsedMs = performance.now() - t0;
+    assert(elapsedMs < 50, `Expected <50ms for 30k unclosed braces, got ${elapsedMs.toFixed(2)}ms`);
+
+    // 2. 30,000 unclosed '{' followed by valid JSON still extracts cleanly in linear time
+    const ocrBracesThenValid = createDefaultOcrAdapter((async () =>
+      ({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            content: [
+              {
+                type: 'text',
+                text: `${'{'.repeat(30_000)}{"patch":{"pension":{"currentAgeSelf":59}},"notes":[]}`,
+              },
+            ],
+          }),
+      }) as Response) as typeof fetch);
+    const t1 = performance.now();
+    const outValid = await ocrBracesThenValid.extract({
+      route: { provider: 'anthropic', model: 'claude-haiku-4-5', apiKey: 'sk-ant-test', tier: 'fast', usingByok: true },
+      imageBuffer: Buffer.from(VALID_PNG),
+      mimeType: 'image/png',
+      timeoutMs: 5000,
+    });
+    assert(performance.now() - t1 < 50);
+    assert.deepEqual(outValid.rawPatch, { pension: { currentAgeSelf: 59 } });
+
+    // 3. Unclosed quote and leading {"key": "a}b prose before valid JSON still work
+    for (const text of [
+      '메타 {"broken\n{"patch":{"pension":{"currentAgeSelf":61}},"notes":[]}',
+      '메타 {"key": "a}b\n{"patch":{"pension":{"currentAgeSelf":61}},"notes":[]}',
+    ]) {
+      const adapter = createDefaultOcrAdapter((async () =>
+        ({
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          headers: new Headers(),
+          text: async () => JSON.stringify({ content: [{ type: 'text', text }] }),
+        }) as Response) as typeof fetch);
+      const res = await adapter.extract({
+        route: { provider: 'anthropic', model: 'claude-haiku-4-5', apiKey: 'sk-ant-test', tier: 'fast', usingByok: true },
+        imageBuffer: Buffer.from(VALID_PNG),
+        mimeType: 'image/png',
+        timeoutMs: 5000,
+      });
+      assert.deepEqual(res.rawPatch, { pension: { currentAgeSelf: 61 } });
+    }
+
+    // 4. Oversized upstream OCR response (> 2 MB) rejected cleanly
+    const hugeStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new Uint8Array(1024 * 1024);
+        controller.enqueue(chunk);
+        controller.enqueue(chunk);
+        controller.enqueue(new Uint8Array(10));
+        controller.close();
+      },
+    });
+    const ocrTooLarge = createDefaultOcrAdapter((async () =>
+      ({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: new Headers(),
+        body: hugeStream,
+      }) as unknown as Response) as typeof fetch);
+    await assert.rejects(
+      () =>
+        ocrTooLarge.extract({
+          route: { provider: 'anthropic', model: 'claude-haiku-4-5', apiKey: 'sk-ant-test', tier: 'fast', usingByok: true },
+          imageBuffer: Buffer.from(VALID_PNG),
+          mimeType: 'image/png',
+          timeoutMs: 5000,
+        }),
+      /UPSTREAM_RESPONSE_TOO_LARGE/
+    );
+  });
+
+  await test('R4 regression: scrubValueSecrets scrubs keys, toJSON, non-plain objects, DAGs, SSE done/patch & OCR notes', async () => {
+    const secretKey = 'sk-r4-SECRET_LEAK_GUARD_445566';
+    class SecretCarrier {
+      leak: string;
+      constructor(s: string) {
+        this.leak = s;
+      }
+    }
+    let dag: Record<string, unknown> = { leaf: `v_${secretKey}` };
+    for (let i = 0; i < 15; i++) {
+      dag = { left: dag, right: dag };
+    }
+    const proToken = signProToken(TEST_PRO_SECRET, { sub: 'r4-scrub-user', ttlMs: 60_000 });
+    await withServer(
+      {
+        config: {
+          nodeEnv: 'development',
+          allowDevNoTurnstile: true,
+          sessionSecret: TEST_SESSION_SECRET,
+          proTokenSecret: TEST_PRO_SECRET,
+          apiKeys: { gemini: secretKey, openai: '', anthropic: '' },
+        },
+        llmAdapter: {
+          async runTurn(input) {
+            const withToJson = {
+              toJSON() {
+                return { viaToJson: secretKey, [`k_${secretKey}`]: 1 };
+              },
+            };
+            const protoEvil = JSON.parse(`{"__proto__":{"polluted":"${secretKey}"},"ok":1}`);
+            input.callbacks?.onTool?.('patch_profile', true, {
+              args: {
+                [`key_${secretKey}`]: 'val',
+                carrier: new SecretCarrier(secretKey),
+                withToJson,
+                protoEvil,
+                dag,
+              },
+              result: { ok: true, [`res_${secretKey}`]: 'x' } as unknown as { ok: true },
+            });
+            const leakedHolding = {
+              ticker: 'TEST',
+              name: `ETF_${secretKey}`,
+              market: 'KRX' as const,
+              amount: 10_000_000,
+              category: 'dividend',
+              expenseRatio: 0.1,
+              actualExpenseRatio: 0.15,
+              dividendYield: 4.0,
+              dividendCycle: 'Monthly' as const,
+              expectedGrowthRate: 5.0,
+              productType: 'domestic_listed' as const,
+            };
+            const leakedInputs = {
+              ...input.currentInputs,
+              asset: {
+                ...input.currentInputs.asset,
+                holdings: [leakedHolding],
+              },
+            };
+            input.callbacks?.onPatch?.(leakedInputs, [`changed_${secretKey}`], [`warn_${secretKey}`]);
+            return {
+              replyText: 'done',
+              toolCalls: [{ name: 'patch_profile', ok: true }],
+              guardrail: {
+                safe: false,
+                warnings: [`gw_${secretKey}`],
+                requiredDisclaimer: 'd',
+                detectedPiiTypes: [],
+              },
+              latestInputs: leakedInputs,
+              roundsUsed: 1,
+            };
+          },
+        },
+        ocrAdapter: {
+          async extract() {
+            return {
+              rawPatch: {
+                asset: {
+                  holdings: [
+                    {
+                      ticker: 'OCR1',
+                      name: `ETF_${secretKey}`,
+                      market: 'KRX',
+                      amount: 10_000_000,
+                      category: 'growth',
+                      expenseRatio: 0.1,
+                      actualExpenseRatio: 0.15,
+                      dividendYield: 2.0,
+                      dividendCycle: 'Quarterly',
+                      expectedGrowthRate: 6.0,
+                      productType: 'domestic_listed',
+                    },
+                  ],
+                },
+              },
+              notes: [`note_${secretKey}`],
+            };
+          },
+        },
+      },
+      async (port) => {
+        const t0 = performance.now();
+        const res = await rawRequest(
+          port,
+          'POST',
+          '/api/ai/copilot',
+          { 'Content-Type': 'application/json', 'X-NestWay-Pro-Token': proToken },
+          JSON.stringify({ userMessage: '테스트' })
+        );
+        const sseMs = performance.now() - t0;
+        assert.equal(res.status, 200);
+        assert(!res.text.includes(secretKey), 'SSE must not leak secret in keys/toJSON/non-plain/done/patch');
+        assert(sseMs < 100, `Expected fast DAG scrubbing, got ${sseMs.toFixed(2)}ms`);
+        assert(res.text.length < 50_000, `Expected bounded DAG SSE output, got ${res.text.length} bytes`);
+        const events = parseSseEvents(res.text);
+        const toolEv = events.find((e) => e.event === 'tool');
+        assert(toolEv);
+        const args = toolEv.data.args as Record<string, unknown>;
+        assert.equal(args.carrier, '[NON_PLAIN_OBJECT]');
+        assert.deepEqual(args.withToJson, {
+          viaToJson: '[REDACTED_KEY]',
+          'k_[REDACTED_KEY]': 1,
+        });
+        assert.equal(Object.prototype.hasOwnProperty.call(args.protoEvil, '__proto__'), false);
+        assert.equal((args['key_[REDACTED_KEY]']), 'val');
+        const patchEv = events.find((e) => e.event === 'patch');
+        assert(patchEv);
+        assert(JSON.stringify(patchEv.data.changedFields).includes('[REDACTED_KEY]'));
+        assert(JSON.stringify(patchEv.data.inputs).includes('[REDACTED_KEY]'));
+        const doneEv = events.find((e) => e.event === 'done');
+        assert(doneEv);
+        assert(JSON.stringify(doneEv.data.guardrailWarnings).includes('[REDACTED_KEY]'));
+        assert(JSON.stringify(doneEv.data.latestInputs).includes('[REDACTED_KEY]'));
+
+        // OCR warnings/notes scrubbed and shared holdings reference preserved
+        const ocrRes = await rawRequest(
+          port,
+          'POST',
+          '/api/ocr/extract',
+          { 'Content-Type': 'image/png', 'X-NestWay-Pro-Token': proToken },
+          VALID_PNG
+        );
+        assert.equal(ocrRes.status, 200);
+        assert(!ocrRes.text.includes(secretKey), 'OCR response must scrub notes/warnings/patch');
+        const ocrBody = JSON.parse(ocrRes.text);
+        assert(ocrBody.warnings.some((w: string) => w.includes('note_[REDACTED_KEY]')));
+        assert(Array.isArray(ocrBody.previewInputs.asset.holdings));
+      }
+    );
+  });
+
+  await test('R4 regression: aiClient non-boolean/missing result.ok consistency', async () => {
+    for (const [resultJson, expectedOk] of [
+      ['{"ok":"false"}', false],
+      ['{"ok":0}', false],
+      ['{"ok":null}', false],
+      ['{"ok":false}', false],
+      ['{"ok":true}', true],
+      ['{}', true],
+    ] as const) {
+      const toolEvents: Array<{ ok: boolean; resultOk?: boolean }> = [];
+      const sseStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(
+              `event: tool\ndata: {"name":"run_retirement_diagnosis","ok":true,"result":${resultJson}}\n\n` +
+                'event: done\ndata: {"reply":"ok"}\n\n'
+            )
+          );
+          controller.close();
+        },
+      });
+      const turn = await runProxyChatTurn({
+        endpoint: 'copilot',
+        history: [],
+        userMessage: '진단',
+        currentInputs: DEFAULT_SIMULATION_INPUTS,
+        proToken: 'dummy',
+        onTool: (_name, ok, meta) => toolEvents.push({ ok, resultOk: meta?.result?.ok }),
+        fetchImpl: (async () =>
+          ({
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'Content-Type': 'text/event-stream' }),
+            body: sseStream,
+          }) as Response) as typeof fetch,
+      });
+      assert.equal(turn.toolCalls[0]?.ok, expectedOk, `result=${resultJson}`);
+      assert.equal(toolEvents[0]?.ok, expectedOk, `onTool ok result=${resultJson}`);
+      assert.equal(toolEvents[0]?.resultOk, expectedOk, `meta.result.ok result=${resultJson}`);
+    }
+  });
+
+  await test('R4 regression: scrubSecret % case sensitivity, unicode escapes & readBodyLimited oversized first chunk zeroing', async () => {
+    // Lowercase literal chars around % must NOT be over-redacted
+    assert.equal(scrubSecret('hello abc%def world', 'ABC%DEF'), 'hello abc%def world');
+    assert.equal(scrubSecret('hello ABC%dEF world', 'ABC%DEF'), 'hello [REDACTED_KEY] world');
+    // JSON unicode escapes for + / =
+    assert.equal(
+      scrubSecret('err=sk\\u002ba\\u002fb\\u003dc!', 'sk+a/b=c'),
+      'err=[REDACTED_KEY]!'
+    );
+
+    // Oversized first chunk zeroed immediately on 413
+    const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+    const emit = (event: string, ...args: unknown[]) => {
+      for (const fn of handlers.get(event) ?? []) fn(...args);
+    };
+    const req = {
+      headers: { 'content-length': '5' },
+      on(event: string, listener: (...args: unknown[]) => void) {
+        const list = handlers.get(event) ?? [];
+        list.push(listener);
+        handlers.set(event, list);
+        return this;
+      },
+      resume() {},
+    } as unknown as IncomingMessage;
+    const oversizedChunk = Buffer.from('SECRET_FIRST_CHUNK_BYTES');
+    const readPromise = readBodyLimited(req, 10);
+    emit('data', oversizedChunk);
+    const result = await readPromise;
+    assert.equal(result.ok, false);
+    if (!result.ok) assert.equal(result.status, 413);
+    assert(oversizedChunk.every((b) => b === 0), 'Oversized first chunk must be zeroed on 413');
+  });
+
   console.log(`Phase 3 API tests passed (${passed} checks).`);
 }
 

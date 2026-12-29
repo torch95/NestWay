@@ -100,21 +100,49 @@ function writeSseEvent(res: ServerResponse, event: string, data: unknown): void 
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
-function scrubValueSecrets(value: unknown, secret: string, depth = 0): unknown {
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function scrubValueSecrets(
+  value: unknown,
+  secret: string,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet()
+): unknown {
   if (!secret) return value;
   if (typeof value === 'string') return scrubSecret(value, secret);
   if (value === null || typeof value !== 'object') return value;
   if (depth >= 16) return '[MAX_DEPTH]';
+  if (seen.has(value)) return '[CIRCULAR_OR_SHARED]';
+  seen.add(value);
+  if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+    let serialized: unknown;
+    try {
+      serialized = (value as { toJSON: () => unknown }).toJSON();
+    } catch {
+      return '[UNSERIALIZABLE]';
+    }
+    return scrubValueSecrets(serialized, secret, depth + 1, seen);
+  }
   if (Array.isArray(value)) {
-    return value.map((item) => scrubValueSecrets(item, secret, depth + 1));
+    return value.map((item) => scrubValueSecrets(item, secret, depth + 1, seen));
   }
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) {
-    return value;
+    if (value instanceof Error) {
+      return scrubSecret(value.message, secret);
+    }
+    return '[NON_PLAIN_OBJECT]';
   }
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    out[k] = scrubValueSecrets(v, secret, depth + 1);
+    const safeKey = scrubSecret(k, secret);
+    if (UNSAFE_OBJECT_KEYS.has(safeKey)) continue;
+    Object.defineProperty(out, safeKey, {
+      value: scrubValueSecrets(v, secret, depth + 1, seen),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return out;
 }
@@ -506,8 +534,8 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
               }),
             onPatch: (inputs, changedFields, warnings) =>
               writeSseEvent(res, 'patch', {
-                inputs,
-                changedFields,
+                inputs: scrubValueSecrets(inputs, route.apiKey),
+                changedFields: scrubValueSecrets(changedFields, route.apiKey),
                 warnings: scrubValueSecrets(warnings, route.apiKey),
               }),
             onDelta: (text) => writeSseEvent(res, 'delta', { text: scrubSecret(text, route.apiKey) }),
@@ -516,9 +544,9 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
         writeSseEvent(res, 'done', {
           reply: scrubSecret(output.replyText, route.apiKey),
           toolCalls: output.toolCalls,
-          guardrailWarnings: output.guardrail.warnings,
+          guardrailWarnings: scrubValueSecrets(output.guardrail.warnings, route.apiKey),
           requiredDisclaimer: output.guardrail.requiredDisclaimer,
-          latestInputs: output.latestInputs,
+          latestInputs: scrubValueSecrets(output.latestInputs, route.apiKey),
         });
       } catch (err) {
         const rawMsg = err instanceof Error ? err.message : 'AI 응답 생성 중 오류가 발생했습니다.';
@@ -640,8 +668,8 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
               }),
             onPatch: (inputs, changedFields, warnings) =>
               writeSseEvent(res, 'patch', {
-                inputs,
-                changedFields,
+                inputs: scrubValueSecrets(inputs, route.apiKey),
+                changedFields: scrubValueSecrets(changedFields, route.apiKey),
                 warnings: scrubValueSecrets(warnings, route.apiKey),
               }),
             onDelta: (text) => writeSseEvent(res, 'delta', { text: scrubSecret(text, route.apiKey) }),
@@ -650,9 +678,9 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
         writeSseEvent(res, 'done', {
           reply: scrubSecret(output.replyText, route.apiKey),
           toolCalls: output.toolCalls,
-          guardrailWarnings: output.guardrail.warnings,
+          guardrailWarnings: scrubValueSecrets(output.guardrail.warnings, route.apiKey),
           requiredDisclaimer: output.guardrail.requiredDisclaimer,
-          latestInputs: output.latestInputs,
+          latestInputs: scrubValueSecrets(output.latestInputs, route.apiKey),
         });
       } catch (err) {
         const rawMsg = err instanceof Error ? err.message : '코파일럿 응답 생성 중 오류가 발생했습니다.';
@@ -804,7 +832,13 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
           timeoutMs: config.requestTimeoutMs,
           signal: abortController.signal,
         });
-        sendJson(res, 200, result);
+        sendJson(res, 200, {
+          ...result,
+          candidatePatch: scrubValueSecrets(result.candidatePatch, route.apiKey),
+          previewInputs: scrubValueSecrets(result.previewInputs, route.apiKey),
+          changedFields: scrubValueSecrets(result.changedFields, route.apiKey),
+          warnings: scrubValueSecrets(result.warnings, route.apiKey),
+        });
       } catch (err) {
         const ocrErr = err as Partial<OcrHttpError>;
         const status =

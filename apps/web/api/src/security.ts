@@ -65,6 +65,23 @@ function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function buildPercentEncodedRegex(variant: string): RegExp {
+  const pattern = variant
+    .split(/(%[0-9a-fA-F]{2})/g)
+    .map((part) => {
+      if (/^%[0-9a-fA-F]{2}$/.test(part)) {
+        const h1 = part[1];
+        const h2 = part[2];
+        const c1 = /[a-fA-F]/.test(h1) ? `[${h1.toLowerCase()}${h1.toUpperCase()}]` : h1;
+        const c2 = /[a-fA-F]/.test(h2) ? `[${h2.toLowerCase()}${h2.toUpperCase()}]` : h2;
+        return `%${c1}${c2}`;
+      }
+      return escapeRegex(part);
+    })
+    .join('');
+  return new RegExp(pattern, 'g');
+}
+
 /**
  * Scrubs any accidental secret echo (raw, '+'-space, encodeURI, encodeURIComponent,
  * double-encoded, and JSON.stringify-escaped variants) BEFORE slicing/truncation.
@@ -96,10 +113,22 @@ export function scrubSecret(text: string, secret: string): string {
   let scrubbed = safeText;
   for (const variant of ordered) {
     if (variant.includes('%')) {
-      scrubbed = scrubbed.replace(new RegExp(escapeRegex(variant), 'gi'), '[REDACTED_KEY]');
+      scrubbed = scrubbed.replace(buildPercentEncodedRegex(variant), '[REDACTED_KEY]');
     } else {
       scrubbed = scrubbed.split(variant).join('[REDACTED_KEY]');
     }
+  }
+  if (jsonEscaped && /[+/=]/.test(jsonEscaped)) {
+    const unicodePattern = jsonEscaped
+      .split(/([+/=])/g)
+      .map((part) => {
+        if (part === '+') return '(?:\\+|\\\\u002[bB])';
+        if (part === '/') return '(?:/|\\\\u002[fF])';
+        if (part === '=') return '(?:=|\\\\u003[dD])';
+        return escapeRegex(part);
+      })
+      .join('');
+    scrubbed = scrubbed.replace(new RegExp(unicodePattern, 'g'), '[REDACTED_KEY]');
   }
   return scrubbed;
 }
@@ -609,7 +638,8 @@ export async function readBodyLimited(
       if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        // Zero any buffered chunks immediately if oversized.
+        // Zero both the incoming oversized chunk and any buffered chunks immediately.
+        if (typeof chunk.fill === 'function') chunk.fill(0);
         clearChunks();
         req.resume();
         finish({

@@ -1275,7 +1275,11 @@ export async function runProxyChatTurn(params: ProxyChatTurnParams): Promise<Pro
         const name = typeof ev.data.name === 'string' ? ev.data.name : '';
         const args = isPlainRecord(ev.data.args) ? ev.data.args : undefined;
         const resultRec = isPlainRecord(ev.data.result) ? ev.data.result : undefined;
-        const toolOk = ev.data.ok === true && (resultRec ? resultRec.ok !== false : true);
+        const hasOwnResultOk = Boolean(
+          resultRec && Object.prototype.hasOwnProperty.call(resultRec, 'ok')
+        );
+        const toolOk =
+          ev.data.ok === true && (hasOwnResultOk ? resultRec!.ok === true : true);
         const meta: ProxyToolEventMeta | undefined =
           args || resultRec
             ? {
@@ -1283,7 +1287,7 @@ export async function runProxyChatTurn(params: ProxyChatTurnParams): Promise<Pro
                 ...(resultRec
                   ? {
                       result: {
-                        ok: resultRec.ok === true,
+                        ok: hasOwnResultOk ? resultRec.ok === true : toolOk,
                         ...(typeof resultRec.appliedPresetId === 'string'
                           ? { appliedPresetId: resultRec.appliedPresetId }
                           : {}),

@@ -707,8 +707,10 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
         createdAt: Date.now(),
       });
     } finally {
-      abortRef.current = null;
-      setIsSending(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setIsSending(false);
+      }
     }
   };
 
