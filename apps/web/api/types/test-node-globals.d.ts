@@ -145,3 +145,18 @@ declare module 'node:http' {
   };
   export default http;
 }
+
+declare module 'node:util' {
+  export const types: {
+    isAnyArrayBuffer(value: unknown): value is ArrayBufferLike;
+  };
+}
+
+declare module 'node:vm' {
+  export function runInNewContext(code: string): unknown;
+  const vm: {
+    runInNewContext: typeof runInNewContext;
+  };
+  export default vm;
+}
+

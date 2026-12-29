@@ -26,11 +26,13 @@ const NON_PRINTABLE_ASCII_PATTERN = /[^\x21-\x7e]/;
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
 const SIG_BASE64URL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
+const MAX_BYOK_KEY_LENGTH = 512;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const SESSION_MAX_ENTRIES = 10_000;
 const RATE_LIMIT_MAX_KEYS = 20_000;
 const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 const TURNSTILE_TIMEOUT_MS = 8_000;
+const HAS_UNICODE_ESCAPE_PATTERN = /\\u00(?:2[bBfF]|3[dD])/;
 
 export interface ByokPassThrough {
   provider: LlmProvider;
@@ -87,6 +89,115 @@ function buildPercentEncodedRegex(variant: string): RegExp {
 }
 
 /**
+ * Linear O(N) offset-mapped normalizer that decodes JSON `\/` and `\u002b`/`\u002f`/`\u003d`
+ * escapes into `+`/`/`/`=`, matches `needle` without multi-branch regex alternations,
+ * and replaces the exact original source spans with `[REDACTED_KEY]`.
+ */
+function scrubUnicodeAndSlashEscapedSecret(text: string, needle: string): string {
+  if (!needle) return text;
+  if (!text.includes('\\/') && !HAS_UNICODE_ESCAPE_PATTERN.test(text)) {
+    return text;
+  }
+
+  const len = text.length;
+  const origStarts = new Int32Array(len + 1);
+  const normParts: string[] = [];
+  let normLen = 0;
+  let chunkStart = 0;
+  let i = 0;
+
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+    if (ch === 92 /* '\\' */ && i + 1 < len) {
+      const next = text.charCodeAt(i + 1);
+      if (next === 92 /* '\\' */) {
+        // Preserve escaped backslash pairs verbatim so `\\u002b` / `\\/` aren't misread.
+        origStarts[normLen++] = i;
+        origStarts[normLen++] = i + 1;
+        i += 2;
+        continue;
+      }
+      if (next === 47 /* '/' */) {
+        if (i > chunkStart) normParts.push(text.slice(chunkStart, i));
+        normParts.push('/');
+        origStarts[normLen++] = i;
+        i += 2;
+        chunkStart = i;
+        continue;
+      }
+      if (
+        next === 117 /* 'u' */ &&
+        i + 5 < len &&
+        text.charCodeAt(i + 2) === 48 /* '0' */ &&
+        text.charCodeAt(i + 3) === 48 /* '0' */
+      ) {
+        const c4 = text.charCodeAt(i + 4);
+        const c5 = text.charCodeAt(i + 5);
+        let mapped = '';
+        if (c4 === 50 /* '2' */ && (c5 === 98 /* 'b' */ || c5 === 66 /* 'B' */)) {
+          mapped = '+';
+        } else if (c4 === 50 /* '2' */ && (c5 === 102 /* 'f' */ || c5 === 70 /* 'F' */)) {
+          mapped = '/';
+        } else if (c4 === 51 /* '3' */ && (c5 === 100 /* 'd' */ || c5 === 68 /* 'D' */)) {
+          mapped = '=';
+        }
+        if (mapped) {
+          if (i > chunkStart) normParts.push(text.slice(chunkStart, i));
+          normParts.push(mapped);
+          origStarts[normLen++] = i;
+          i += 6;
+          chunkStart = i;
+          continue;
+        }
+      }
+    }
+    origStarts[normLen++] = i;
+    i += 1;
+  }
+  if (len > chunkStart) normParts.push(text.slice(chunkStart, len));
+  origStarts[normLen] = len;
+
+  const norm = normParts.length === 1 ? normParts[0] : normParts.join('');
+  const ranges: Array<[number, number]> = [];
+
+  if (!needle.includes('%')) {
+    let searchFrom = 0;
+    const maxStart = norm.length - needle.length;
+    while (searchFrom <= maxStart) {
+      const idx = norm.indexOf(needle, searchFrom);
+      if (idx === -1) break;
+      const endIdx = idx + needle.length;
+      ranges.push([origStarts[idx], origStarts[endIdx]]);
+      searchFrom = endIdx;
+    }
+  } else {
+    const re = buildPercentEncodedRegex(needle);
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(norm)) !== null) {
+      const matchLen = match[0].length;
+      if (matchLen === 0) {
+        re.lastIndex += 1;
+        continue;
+      }
+      const idx = match.index;
+      ranges.push([origStarts[idx], origStarts[idx + matchLen]]);
+    }
+  }
+
+  if (ranges.length === 0) return text;
+
+  const out: string[] = [];
+  let cursor = 0;
+  for (const [start, end] of ranges) {
+    if (start > cursor) out.push(text.slice(cursor, start));
+    out.push('[REDACTED_KEY]');
+    cursor = end;
+  }
+  if (cursor < len) out.push(text.slice(cursor));
+  return out.join('');
+}
+
+/**
  * Scrubs any accidental secret echo (raw, '+'-space, encodeURI, encodeURIComponent,
  * double-encoded, and JSON.stringify-escaped variants) BEFORE slicing/truncation.
  */
@@ -128,19 +239,7 @@ export function scrubSecret(text: string, secret: string): string {
     }
   }
   if (jsonEscaped && /[+/=]/.test(jsonEscaped)) {
-    const unicodePattern = jsonEscaped
-      .split(/([+/=]|%[0-9a-fA-F]{2})/g)
-      .map((part) => {
-        if (part === '+') return '(?:\\+|\\\\u002[bB])';
-        if (part === '/') return '(?:/|\\\\/|\\\\u002[fF])';
-        if (part === '=') return '(?:=|\\\\u003[dD])';
-        if (/^%[0-9a-fA-F]{2}$/.test(part)) {
-          return percentEncodedHexPattern(part);
-        }
-        return escapeRegex(part);
-      })
-      .join('');
-    scrubbed = scrubbed.replace(new RegExp(unicodePattern, 'g'), '[REDACTED_KEY]');
+    scrubbed = scrubUnicodeAndSlashEscapedSecret(scrubbed, jsonEscaped);
   }
   return scrubbed;
 }
@@ -181,7 +280,12 @@ export function parseByokHeaders(
   if (!rawKey && !rawProvider && !rawModel) {
     return { present: false };
   }
-  if (!rawKey || CONTROL_CHAR_PATTERN.test(rawKey) || NON_PRINTABLE_ASCII_PATTERN.test(rawKey)) {
+  if (
+    !rawKey ||
+    rawKey.length > MAX_BYOK_KEY_LENGTH ||
+    CONTROL_CHAR_PATTERN.test(rawKey) ||
+    NON_PRINTABLE_ASCII_PATTERN.test(rawKey)
+  ) {
     return {
       present: true,
       ok: false,

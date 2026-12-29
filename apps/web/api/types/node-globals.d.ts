@@ -156,3 +156,10 @@ declare module 'node:http' {
   export type RequestListener = (req: IncomingMessage, res: ServerResponse) => void;
   export function createServer(listener: RequestListener): Server;
 }
+
+declare module 'node:util' {
+  export const types: {
+    isAnyArrayBuffer(value: unknown): value is ArrayBufferLike;
+  };
+}
+

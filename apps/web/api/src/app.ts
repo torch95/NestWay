@@ -4,6 +4,7 @@ import {
   type ServerResponse,
   createServer,
 } from 'node:http';
+import { types as utilTypes } from 'node:util';
 import {
   TIER1_QUESTIONS,
   TIER1_SLOTS,
@@ -114,7 +115,7 @@ function scrubValueSecrets(
   if (depth >= 16) return '[MAX_DEPTH]';
   if (seen.has(value)) return '[CIRCULAR_OR_SHARED]';
   seen.add(value);
-  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+  if (ArrayBuffer.isView(value) || utilTypes.isAnyArrayBuffer(value)) {
     return '[NON_PLAIN_OBJECT]';
   }
   let toJsonFn: unknown;

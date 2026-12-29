@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http, { type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
 import path from 'node:path';
+import vm from 'node:vm';
 import {
   buildSystemPrompt,
   checkAssistantOutputGuardrails,
@@ -2185,6 +2186,113 @@ async function main() {
       'uni=[REDACTED_KEY]'
     );
     assert.equal(scrubSecret('hello abc%def world', 'ABC%DEF'), 'hello abc%def world');
+  });
+
+  await test('R6 regression: parseByokHeaders caps key length at 512', () => {
+    const valid512 = parseByokHeaders({
+      'x-nestway-byok-provider': 'openai',
+      'x-nestway-byok-key': `sk-${'a'.repeat(509)}`,
+    });
+    assert(valid512.present);
+    assert.equal(valid512.ok, true);
+
+    const invalid513 = parseByokHeaders({
+      'x-nestway-byok-provider': 'openai',
+      'x-nestway-byok-key': `sk-${'a'.repeat(510)}`,
+    });
+    assert(invalid513.present);
+    assert.equal(invalid513.ok, false);
+    if (!invalid513.ok) {
+      assert.match(invalid513.message, /BYOK API 키 헤더/);
+    }
+  });
+
+  await test('R6 regression: scrubSecret linear performance on repeating / and + inputs', () => {
+    const cases: Array<[string, string, string]> = [
+      ['50k_slash_vs_200', '/'.repeat(50_000), `${'/'.repeat(200)}x`],
+      ['25k_esc_slash_vs_200', '\\/'.repeat(25_000), `${'/'.repeat(200)}x`],
+      ['25k_esc_slash_vs_2000', '\\/'.repeat(25_000), `${'/'.repeat(2000)}x`],
+      ['50k_plus_vs_2000', '+'.repeat(50_000), `${'+'.repeat(2000)}x`],
+    ];
+    for (const [label, text, key] of cases) {
+      const t0 = performance.now();
+      const out = scrubSecret(text, key);
+      const elapsed = performance.now() - t0;
+      assert.equal(out, text, `${label} should not mutate non-matching input`);
+      assert(elapsed < 50, `${label} took ${elapsed.toFixed(2)}ms (expected < 50ms)`);
+    }
+    assert.equal(scrubSecret('{"k":"sk\\/a+b"}', 'sk/a+b'), '{"k":"[REDACTED_KEY]"}');
+    assert.equal(
+      scrubSecret('{"k":"sk\\"a\\\\b\\/c\\u002bd\\u003de"}', 'sk"a\\b/c+d=e'),
+      '{"k":"[REDACTED_KEY]"}'
+    );
+    assert.equal(
+      scrubSecret('uni=sk\\u002b1\\u002f2\\u003d3%2b4', 'sk+1/2=3%2B4'),
+      'uni=[REDACTED_KEY]'
+    );
+    assert.equal(scrubSecret('hello abc%def world', 'ABC%DEF'), 'hello abc%def world');
+  });
+
+  await test('R6 regression: cross-realm ArrayBuffer and SharedArrayBuffer with own toJSON blocked on /api/ai/onboarding', async () => {
+    const secretKey = 'sk-r6-CROSS_REALM_AB_SECRET_991122';
+    const rawBytes = Array.from(Buffer.from(secretKey, 'utf8'));
+    const rawBytesJson = JSON.stringify(rawBytes);
+
+    await withServer(
+      {
+        config: {
+          nodeEnv: 'development',
+          allowDevNoTurnstile: true,
+          sessionSecret: TEST_SESSION_SECRET,
+          proTokenSecret: TEST_PRO_SECRET,
+          apiKeys: { gemini: secretKey, openai: '', anthropic: '' },
+        },
+        llmAdapter: {
+          async runTurn(input) {
+            const crossRealmAb = vm.runInNewContext(`new ArrayBuffer(${rawBytes.length})`) as ArrayBuffer;
+            new Uint8Array(crossRealmAb).set(rawBytes);
+            Object.defineProperty(crossRealmAb, 'toJSON', {
+              value: () => Array.from(new Uint8Array(crossRealmAb)),
+            });
+
+            const sharedAb = new SharedArrayBuffer(rawBytes.length);
+            new Uint8Array(sharedAb).set(rawBytes);
+            Object.defineProperty(sharedAb, 'toJSON', {
+              value: () => Array.from(new Uint8Array(sharedAb)),
+            });
+
+            input.callbacks?.onTool?.('patch_profile', true, {
+              args: { crossRealmAb, sharedAb },
+              result: { ok: true },
+            });
+            return {
+              replyText: 'ok',
+              toolCalls: [{ name: 'patch_profile', ok: true }],
+              guardrail: { safe: true, warnings: [], requiredDisclaimer: 'd', detectedPiiTypes: [] },
+              latestInputs: input.currentInputs,
+              roundsUsed: 1,
+            };
+          },
+        },
+      },
+      async (port) => {
+        const res = await rawRequest(
+          port,
+          'POST',
+          '/api/ai/onboarding',
+          { 'Content-Type': 'application/json' },
+          JSON.stringify({ userMessage: '테스트' })
+        );
+        assert.equal(res.status, 200);
+        assert(!res.text.includes(secretKey), 'must not leak raw secret');
+        assert(!res.text.includes(rawBytesJson), 'must not leak raw ArrayBuffer/SharedArrayBuffer bytes');
+        const toolEv = parseSseEvents(res.text).find((e) => e.event === 'tool');
+        assert(toolEv, 'tool event expected');
+        const args = toolEv.data.args as Record<string, unknown>;
+        assert.equal(args.crossRealmAb, '[NON_PLAIN_OBJECT]');
+        assert.equal(args.sharedAb, '[NON_PLAIN_OBJECT]');
+      }
+    );
   });
 
   console.log(`Phase 3 API tests passed (${passed} checks).`);
