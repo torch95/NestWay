@@ -758,6 +758,157 @@ async function run() {
     assert(tailCss.includes('.byok-modal-backdrop') && tailCss.includes('z-index: 105;'), '.byok-modal-backdrop must use z-index: 105');
   }
 
+  // 9. Phase 2 Iteration 3 regressions (R2, R4, R5)
+  // 9a. R2: non-string parsed.error.message in HTTP 500 JSON & non-string scrubApiKey input
+  {
+    assert(scrubApiKey(12345 as any, fakeKey) === '12345', 'scrubApiKey must safely coerce non-string text');
+    assert(scrubApiKey(null as any, fakeKey) === '', 'scrubApiKey must safely coerce null text');
+    assert(scrubApiKey(`err ${fakeKey}`, null as any) === `err ${fakeKey}`, 'scrubApiKey must safely handle null apiKey');
+
+    const cases: Array<{ label: string; message: unknown }> = [
+      { label: 'number', message: 50301 },
+      { label: 'object', message: { code: 'UPSTREAM_ERR', key: fakeKey } },
+      { label: 'array', message: ['upstream', fakeKey] },
+      { label: 'boolean', message: false },
+    ];
+    for (const c of cases) {
+      const mockFetch: typeof fetch = (async () =>
+        new Response(JSON.stringify({ error: { message: c.message } }), { status: 500 })) as typeof fetch;
+      let errMsg = '';
+      try {
+        await runByokChatTurn({
+          config: { provider: 'openai', model: 'gpt-4.1-mini', apiKey: fakeKey },
+          history: [],
+          userMessage: 'hi',
+          currentInputs: customInputs,
+          fetchImpl: mockFetch,
+        });
+      } catch (err) {
+        errMsg = err instanceof Error ? err.message : '';
+      }
+      assert(
+        errMsg.includes('API 오류 (500):') &&
+          !errMsg.includes('is not a function') &&
+          !errMsg.includes(fakeKey),
+        `R2 non-string error.message (${c.label}) must return scrubbed HTTP 500 error, got: ${errMsg}`
+      );
+      if (c.label === 'object' || c.label === 'array') {
+        assert(
+          errMsg.includes('[REDACTED_KEY]'),
+          `R2 non-string error.message (${c.label}) must redact embedded key, got: ${errMsg}`
+        );
+      }
+    }
+  }
+
+  // 9b. R4: retire_plus_2y at ages 78, 79, 80, 81, 85 (never negative +-N년)
+  {
+    const expectedLabels: Array<{ age: number; label: string }> = [
+      { age: 78, label: '비교안: 은퇴 80세 (+2년)' },
+      { age: 79, label: '비교안: 은퇴 80세 (+1년)' },
+      { age: 80, label: '비교안: 은퇴 80세 (이미 상한 80세)' },
+      { age: 81, label: '비교안: 은퇴 81세 (이미 상한 81세)' },
+      { age: 85, label: '비교안: 은퇴 85세 (이미 상한 85세)' },
+    ];
+    for (const tc of expectedLabels) {
+      const inputsAtAge = defineInputs({
+        ...PRESET_SCENARIOS[0].inputs,
+        pension: { ...PRESET_SCENARIOS[0].inputs.pension, currentAgeSelf: Math.min(75, tc.age - 2) },
+        transition: { ...PRESET_SCENARIOS[0].inputs.transition, targetRetirementAgeSelf: tc.age },
+      });
+      const res = runDeterministicQuickAction('retire_plus_2y', inputsAtAge);
+      assert(
+        res.result.ok &&
+          res.summary.includes(tc.label) &&
+          !res.summary.includes('+-'),
+        `R4 retire_plus_2y at age ${tc.age} expected "${tc.label}" with no "+-", got: ${res.summary}`
+      );
+    }
+  }
+
+  // 9c. R5: plan_b extreme failing scenario where livingCut, retireDelayYears, extraMonthlySavings are all null
+  {
+    const base = PRESET_SCENARIOS[0].inputs;
+    const extremeInputs = defineInputs({
+      ...base,
+      asset: {
+        ...base.asset,
+        totalInvestment: 10_000_000,
+        inputMode: 'macro',
+        holdings: undefined,
+      },
+      realEstate: {
+        ...base.realEstate,
+        housingType: 'own',
+        officiallyAssessedValue: 0,
+        leaseDeposit: 0,
+        monthlyRent: 0,
+        transition: {
+          ...base.realEstate.transition,
+          strategy: 'keep',
+          monthlyRentExpense: 0,
+        },
+      },
+      cashflow: {
+        ...base.cashflow,
+        targetNetMonthlyLivingExpense: 25_000_000,
+        monthlyFixedExpense: 0,
+      },
+      pension: {
+        ...base.pension,
+        hasSpouse: false,
+        currentAgeSelf: 50,
+        expectedMonthlyPensionSelf: 0,
+        expectedMonthlyPensionSpouse: 0,
+      },
+      transition: {
+        ...base.transition,
+        targetRetirementAgeSelf: 55,
+        expectedSeverancePay: 0,
+        spouseExpectedSeverancePay: 0,
+        preRetirementMonthlySavings: 0,
+      },
+      accounts: {
+        ...base.accounts,
+        selfIsaBalance: 0,
+        selfIsaAnnualAddition: 0,
+        spouseIsaBalance: 0,
+        spouseIsaAnnualAddition: 0,
+        selfPersonalPensionBalance: 0,
+        selfPersonalPensionAnnualAddition: 0,
+        spousePersonalPensionBalance: 0,
+        spousePersonalPensionAnnualAddition: 0,
+        selfRetirementPensionBalance: 0,
+        spouseRetirementPensionBalance: 0,
+        shelteredInputMode: 'macro',
+        shelteredHoldings: undefined,
+      },
+    });
+    const pbRes = runDeterministicQuickAction('plan_b', extremeInputs);
+    assert(pbRes.result.ok, `R5 extreme plan_b must succeed: ${pbRes.summary}`);
+    const d = pbRes.result.data as Record<string, unknown>;
+    assert(
+      d.livingCut === null &&
+        d.retireDelayYears === null &&
+        d.savingsApplicable === true &&
+        d.extraMonthlySavings === null,
+      `R5 expected all null levers with savingsApplicable=true, got: ${JSON.stringify({
+        livingCut: d.livingCut,
+        retireDelayYears: d.retireDelayYears,
+        savingsApplicable: d.savingsApplicable,
+        extraMonthlySavings: d.extraMonthlySavings,
+      })}`
+    );
+    assert(
+      !pbRes.summary.includes('+0년 연기') &&
+        !pbRes.summary.includes('월 -') &&
+        pbRes.summary.includes('생활비 조정안: 미적용 (현 조건 기준 산출 불가)') &&
+        pbRes.summary.includes('은퇴 시기 조정안: 미적용 (현 조건 기준 산출 불가)') &&
+        pbRes.summary.includes('추가 저축안: 미적용 (현 조건 기준 산출 불가)'),
+      `R5 extreme plan_b summary misleading: ${pbRes.summary}`
+    );
+  }
+
   console.log('ALL Phase 2 BYOK/client & static invariant checks passed!');
 }
 

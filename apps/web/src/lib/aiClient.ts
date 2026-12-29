@@ -96,8 +96,9 @@ function escapeRegex(str: string): string {
  * encodeURI, and '+'-for-space variants) from upstream errors and assistant replies.
  */
 export function scrubApiKey(text: string, apiKey: string): string {
-  const key = apiKey.trim();
-  if (!key) return text;
+  const safeText = typeof text === 'string' ? text : String(text ?? '');
+  const key = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (!key) return safeText;
   const variants = new Set<string>();
   variants.add(key);
   variants.add(key.replace(/ /g, '+'));
@@ -117,7 +118,7 @@ export function scrubApiKey(text: string, apiKey: string): string {
   }
   // Sort longest first so double-encoded variants are redacted before substrings.
   const ordered = Array.from(variants).filter(Boolean).sort((a, b) => b.length - a.length);
-  let scrubbed = text;
+  let scrubbed = safeText;
   for (const variant of ordered) {
     if (variant.includes('%')) {
       scrubbed = scrubbed.replace(new RegExp(escapeRegex(variant), 'gi'), '[REDACTED_KEY]');
@@ -350,9 +351,22 @@ async function fetchJsonChecked(
     if (!res.ok) {
       let detail = rawText.slice(0, 240);
       try {
-        const parsed = JSON.parse(rawText) as { error?: { message?: string } | string };
-        if (typeof parsed.error === 'string') detail = parsed.error;
-        else if (parsed.error?.message) detail = parsed.error.message;
+        const parsed: unknown = JSON.parse(rawText);
+        if (isPlainRecord(parsed)) {
+          if (typeof parsed.error === 'string') {
+            detail = parsed.error;
+          } else if (
+            isPlainRecord(parsed.error) &&
+            parsed.error.message !== undefined &&
+            parsed.error.message !== null
+          ) {
+            if (typeof parsed.error.message === 'string' && parsed.error.message) {
+              detail = parsed.error.message;
+            } else if (typeof parsed.error.message !== 'string') {
+              detail = JSON.stringify(parsed.error.message);
+            }
+          }
+        }
       } catch {
         // use truncated plain text
       }
@@ -704,9 +718,9 @@ export function runDeterministicQuickAction(
 
   if (actionId === 'retire_plus_2y') {
     const baseRetireAge = inputs.transition.targetRetirementAgeSelf ?? 60;
-    const targetRetireAge = Math.min(80, baseRetireAge + 2);
+    const targetRetireAge = baseRetireAge >= 80 ? baseRetireAge : Math.min(80, baseRetireAge + 2);
     const deltaYears = targetRetireAge - baseRetireAge;
-    const deltaLabel = deltaYears === 0 ? '이미 상한 80세' : `+${deltaYears}년`;
+    const deltaLabel = deltaYears === 0 ? `이미 상한 ${baseRetireAge}세` : `+${deltaYears}년`;
     const variantLabel = `은퇴 ${targetRetireAge}세 (${deltaLabel})`;
     const result = executeTool('compare_what_if', {
       baselineInputs: inputs,
@@ -755,13 +769,20 @@ export function runDeterministicQuickAction(
       d.livingCut === null && !d.livingCutFormatted
         ? '생활비 조정안: 미적용 (현 조건 기준 산출 불가)'
         : `생활비 조정안: 월 ${d.livingCutFormatted ?? formatWonCompact(d.livingCut)} 감액`;
+    const retireDelayLine =
+      typeof d.retireDelayYears === 'number' && Number.isFinite(d.retireDelayYears)
+        ? `은퇴 시기 조정안: +${d.retireDelayYears}년 연기`
+        : '은퇴 시기 조정안: 미적용 (현 조건 기준 산출 불가)';
+    const extraSavingsLine = !d.savingsApplicable
+      ? '추가 저축안: 이미 은퇴 시점 도달로 미적용'
+      : d.extraMonthlySavings === null && !d.extraMonthlySavingsFormatted
+        ? '추가 저축안: 미적용 (현 조건 기준 산출 불가)'
+        : `추가 저축안: 월 ${d.extraMonthlySavingsFormatted ?? formatWonCompact(d.extraMonthlySavings)}`;
     const summary = [
       `현재 생존확률: ${d.survivalProbabilityPercent ?? '-'}% · 월 여유/부족: ${d.monthlyBufferFormatted ?? formatWonCompact(d.monthlyBuffer)}`,
       livingCutLine,
-      `은퇴 시기 조정안: +${d.retireDelayYears ?? 0}년 연기`,
-      d.savingsApplicable
-        ? `추가 저축안: 월 ${d.extraMonthlySavingsFormatted ?? formatWonCompact(d.extraMonthlySavings)}`
-        : '추가 저축안: 이미 은퇴 시점 도달로 미적용',
+      retireDelayLine,
+      extraSavingsLine,
     ].join('\n');
     return { actionId, toolName: 'compute_plan_b', title: 'Plan B 레버 계산', summary, result };
   }
