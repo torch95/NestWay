@@ -310,6 +310,10 @@ const SECONDARY_AGE_FIELDS: ReadonlySet<string> = new Set([
   'ageSelf',
   'activeAgeEnd',
   'stableAgeEnd',
+  'selfPersonalPensionStartAge',
+  'spousePersonalPensionStartAge',
+  'selfRetirementPensionStartAge',
+  'spouseRetirementPensionStartAge',
 ]);
 
 function validateScalarField(key: string, val: unknown, path: string): void {
@@ -526,6 +530,15 @@ export function validateSimulationInputs(raw: unknown): SimulationInputs {
     );
   }
   const merged = validateAndMergePatch(DEFAULT_SIMULATION_INPUTS, raw);
+  const hasDefinedField = Object.values(raw).some(
+    (sec) => isPlainObject(sec) && Object.values(sec).some((v) => v !== undefined)
+  );
+  if (!hasDefinedField) {
+    throw new ValidationError(
+      'EMPTY_INPUTS',
+      'inputs는 최소 1개 이상의 유효한 섹션 필드를 포함해야 합니다.'
+    );
+  }
   return merged.inputs;
 }
 

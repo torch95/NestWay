@@ -8,6 +8,7 @@
     "build": "vite build"
   },
   "dependencies": {
+    "@nestway/agent": "*",
     "@nestway/engine": "*",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

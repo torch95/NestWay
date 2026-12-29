@@ -32,6 +32,7 @@ export interface InputWizardProps {
   onStepChange?: (step: number) => void;
   onChange: (next: SimulationInputs) => void;
   onCompleteToGuide: () => void;
+  externalSyncVersion?: number;
 }
 
 const STRESS_LABELS: Record<MarketStressScenarioType, string> = {
@@ -160,6 +161,15 @@ const WIZARD_STEPS: WizardStepMeta[] = [
 export const presetDisplayLabel = (label: string): string =>
   label.replace(/(\d+)세 -> \1세 은퇴/, '$1세 즉시 은퇴').replace(/\s*->\s*/g, ' → ');
 
+function computeStep7SeparateMode(a: SimulationInputs['accounts']): boolean {
+  if (!a.overrideSymmetricAccountReturns) return false;
+  const isSymmetricWithIrpCap =
+    (a.applyIrpRiskAssetCap ?? true) &&
+    a.isaExpectedReturnRate === a.personalPensionReturnRate &&
+    a.irpExpectedReturnRate === Number(((a.isaExpectedReturnRate ?? 0) * 0.7 + 3.5 * 0.3).toFixed(2));
+  return !isSymmetricWithIrpCap;
+}
+
 export const InputWizard: React.FC<InputWizardProps> = ({
   inputs,
   plan,
@@ -167,6 +177,7 @@ export const InputWizard: React.FC<InputWizardProps> = ({
   onStepChange,
   onChange,
   onCompleteToGuide,
+  externalSyncVersion,
 }) => {
   // currentStep: 1 ~ 10 (단일 항목 입력), 11 (전체 입력 요약 확인 화면)
   const [internalStep, setInternalStep] = useState<number>(1);
@@ -195,14 +206,18 @@ export const InputWizard: React.FC<InputWizardProps> = ({
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   // U-4: 새로고침·리마운트 후에도 저장된 계좌 수익률 모드로 탭 복원 (연동 탭의 IRP 70% 한도 체크는 '연동' 유지)
   const [step7SeparateMode, setStep7SeparateMode] = useState<boolean>(() => {
-    const a = inputs.accounts;
-    if (!a.overrideSymmetricAccountReturns) return false;
-    const isSymmetricWithIrpCap =
-      (a.applyIrpRiskAssetCap ?? true) &&
-      a.isaExpectedReturnRate === a.personalPensionReturnRate &&
-      a.irpExpectedReturnRate === Number(((a.isaExpectedReturnRate ?? 0) * 0.7 + 3.5 * 0.3).toFixed(2));
-    return !isSymmetricWithIrpCap;
+    return computeStep7SeparateMode(inputs.accounts);
   });
+
+  const lastSyncVersionRef = useRef<number>(externalSyncVersion ?? 0);
+  useEffect(() => {
+    if (externalSyncVersion === undefined || externalSyncVersion === lastSyncVersionRef.current) {
+      return;
+    }
+    lastSyncVersionRef.current = externalSyncVersion;
+    setActivePresetId(null);
+    setStep7SeparateMode(computeStep7SeparateMode(inputs.accounts));
+  }, [externalSyncVersion, inputs.accounts]);
 
   const [step10CorpExpanded, setStep10CorpExpanded] = useState(false);
 

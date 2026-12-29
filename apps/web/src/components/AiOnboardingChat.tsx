@@ -1,0 +1,973 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  LEGAL_DISCLAIMER_KR,
+  PII_MINIMIZATION_WARNING_KR,
+  TIER1_QUESTIONS,
+  TIER2_BRANCH_LABELS,
+  type InterviewEvent,
+  type InterviewState,
+  type Tier1Slot,
+  type Tier2Branch,
+  advanceInterviewState,
+  executeTool,
+  getInterviewStatus,
+} from '@nestway/agent';
+import {
+  PRESET_SCENARIOS,
+  type OptimizationMasterPlan,
+  type SimulationInputs,
+} from '@nestway/engine';
+import {
+  type ChatMessageItem,
+  type QuickActionId,
+  checkUserInputPii,
+  runByokChatTurn,
+  runDeterministicQuickAction,
+} from '../lib/aiClient';
+import {
+  BYOK_PROVIDER_LABELS,
+  type ByokConfig,
+  isByokConfigured,
+} from '../lib/byokStorage';
+import { WizardLiveChip } from './WizardLiveChip';
+
+export interface AiOnboardingChatProps {
+  inputs: SimulationInputs;
+  plan: OptimizationMasterPlan;
+  interviewState: InterviewState;
+  messages: ChatMessageItem[];
+  byokConfig: ByokConfig | null;
+  onUpdateInterviewState: (next: InterviewState) => void;
+  onAppendMessage: (msg: ChatMessageItem) => void;
+  onApplyExternalInputs: (next: SimulationInputs, notice?: string) => void;
+  onOpenByokSettings: () => void;
+  onSwitchToManual: (step?: number) => void;
+  onSwitchToBriefing: () => void;
+}
+
+interface DiagnosisSnapshot {
+  verdictBadge: string;
+  verdictSummary: string;
+  survivalProbabilityPercent: number;
+  winnerTitle: string;
+  finalNetFormatted: string;
+  sustainableMonthlyFormatted: string;
+  triggeredBranches: Tier2Branch[];
+  maxResidual: number;
+}
+
+const PII_TYPE_LABELS: Record<string, string> = {
+  rrn: '주민등록번호 형식',
+  mobile_phone: '휴대전화번호 형식',
+  card_number: '카드번호 형식',
+  bank_account: '계좌번호 형식',
+};
+
+const BRANCH_TO_ACTION: Partial<Record<Tier2Branch, QuickActionId>> = {
+  plan_b: 'plan_b',
+  corporate: 'corporate_tax_cliff',
+  hi_dependent: 'hi_dependent_cliff',
+};
+
+function makeMsgId(): string {
+  return `m_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function inferSlotsFromChangedFields(changedFields: readonly string[]): Tier1Slot[] {
+  const matched = new Set<Tier1Slot>();
+  for (const field of changedFields) {
+    for (const q of TIER1_QUESTIONS) {
+      if (q.fields.includes(field)) {
+        matched.add(q.slot);
+      }
+    }
+  }
+  return Array.from(matched);
+}
+
+function extractDiagnosisSnapshot(data: unknown): DiagnosisSnapshot | null {
+  if (!data || typeof data !== 'object') return null;
+  const d = data as Record<string, any>;
+  if (!d.verdict || typeof d.survivalProbabilityPercent !== 'number') return null;
+  return {
+    verdictBadge: String(d.verdict.badge ?? ''),
+    verdictSummary: String(d.verdict.summary ?? ''),
+    survivalProbabilityPercent: d.survivalProbabilityPercent,
+    winnerTitle: String(d.winnerTitle ?? ''),
+    finalNetFormatted: String(d.activeCard?.finalDisposableNetWorthFormatted ?? '-'),
+    sustainableMonthlyFormatted: String(d.activeCard?.sustainableMonthlyLivingExpenseFormatted ?? '-'),
+    triggeredBranches: Array.isArray(d.triggeredTier2Branches)
+      ? (d.triggeredTier2Branches as Tier2Branch[])
+      : [],
+    maxResidual: typeof d.maxAccountingResidualAbs === 'number' ? d.maxAccountingResidualAbs : 0,
+  };
+}
+
+export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
+  inputs,
+  plan,
+  interviewState,
+  messages,
+  byokConfig,
+  onUpdateInterviewState,
+  onAppendMessage,
+  onApplyExternalInputs,
+  onOpenByokSettings,
+  onSwitchToManual,
+  onSwitchToBriefing,
+}) => {
+  const [draft, setDraft] = useState('');
+  const [isSending, setIsSending] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [pendingPiiTypes, setPendingPiiTypes] = useState<string[] | null>(null);
+  const [latestDiagnosis, setLatestDiagnosis] = useState<DiagnosisSnapshot | null>(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const snap = extractDiagnosisSnapshot(messages[i].toolPayload);
+      if (snap) return snap;
+    }
+    return null;
+  });
+
+  // Guided Tier 1 quick-entry form values synced cleanly per current question
+  const [hasSpouseInput, setHasSpouseInput] = useState<boolean>(inputs.pension.hasSpouse ?? true);
+  const [ageSelfInput, setAgeSelfInput] = useState<number>(inputs.pension.currentAgeSelf);
+  const [ageSpouseInput, setAgeSpouseInput] = useState<number>(inputs.pension.currentAgeSpouse);
+  const [retireAgeInput, setRetireAgeInput] = useState<number>(
+    inputs.transition.targetRetirementAgeSelf
+  );
+  const [livingManInput, setLivingManInput] = useState<number>(
+    Math.round(inputs.cashflow.targetNetMonthlyLivingExpense / 10_000)
+  );
+  const [generalAssetEokInput, setGeneralAssetEokInput] = useState<number>(
+    Number((inputs.asset.totalInvestment / 100_000_000).toFixed(2))
+  );
+  const [selfIsaManInput, setSelfIsaManInput] = useState<number>(
+    Math.round((inputs.accounts.selfIsaBalance ?? 0) / 10_000)
+  );
+  const [selfPensionManInput, setSelfPensionManInput] = useState<number>(
+    Math.round((inputs.accounts.selfPersonalPensionBalance ?? 0) / 10_000)
+  );
+  const [selfIrpManInput, setSelfIrpManInput] = useState<number>(
+    Math.round((inputs.accounts.selfRetirementPensionBalance ?? 0) / 10_000)
+  );
+  const [severanceManInput, setSeveranceManInput] = useState<number>(
+    Math.round((inputs.transition.expectedSeverancePay ?? 0) / 10_000)
+  );
+  const [monthlySaveManInput, setMonthlySaveManInput] = useState<number>(
+    Math.round((inputs.transition.preRetirementMonthlySavings ?? 0) / 10_000)
+  );
+  const [housingTypeInput, setHousingTypeInput] = useState<'own' | 'rent'>(
+    inputs.realEstate.housingType === 'rent' ? 'rent' : 'own'
+  );
+  const [houseValueEokInput, setHouseValueEokInput] = useState<number>(
+    Number(((inputs.realEstate.officiallyAssessedValue ?? 0) / 100_000_000).toFixed(2))
+  );
+  const [leaseDepositEokInput, setLeaseDepositEokInput] = useState<number>(
+    Number(((inputs.realEstate.leaseDeposit ?? 0) / 100_000_000).toFixed(2))
+  );
+  const [monthlyRentManInput, setMonthlyRentManInput] = useState<number>(
+    Math.round((inputs.realEstate.monthlyRent ?? 0) / 10_000)
+  );
+  const [npsSelfManInput, setNpsSelfManInput] = useState<number>(
+    Math.round((inputs.pension.expectedMonthlyPensionSelf ?? 0) / 10_000)
+  );
+  const [npsSpouseManInput, setNpsSpouseManInput] = useState<number>(
+    Math.round((inputs.pension.expectedMonthlyPensionSpouse ?? 0) / 10_000)
+  );
+
+  const abortRef = useRef<AbortController | null>(null);
+  const status = useMemo(() => getInterviewStatus(interviewState), [interviewState]);
+  const byokReady = isByokConfigured(byokConfig);
+
+  const advanceMultiple = (base: InterviewState, events: InterviewEvent[]): InterviewState => {
+    let cur = base;
+    for (const ev of events) {
+      cur = advanceInterviewState(cur, ev);
+    }
+    return cur;
+  };
+
+  const runDiagnosisAndRecord = (targetInputs: SimulationInputs, baseState: InterviewState, label?: string) => {
+    const diag = runDeterministicQuickAction('diagnosis', targetInputs);
+    if (diag.result.ok) {
+      const snap = extractDiagnosisSnapshot(diag.result.data);
+      if (snap) {
+        setLatestDiagnosis(snap);
+        const nextState = advanceInterviewState(baseState, {
+          type: 'complete_diagnosis',
+          triggeredBranches: snap.triggeredBranches,
+        });
+        onUpdateInterviewState(nextState);
+      } else {
+        onUpdateInterviewState(baseState);
+      }
+    } else {
+      onUpdateInterviewState(baseState);
+    }
+    onAppendMessage({
+      id: makeMsgId(),
+      role: 'assistant',
+      content: label ? `[${label}]\n${diag.summary}` : diag.summary,
+      toolNames: ['run_retirement_diagnosis'],
+      requiredDisclaimer: LEGAL_DISCLAIMER_KR,
+      isDeterministic: true,
+      quickActionId: 'diagnosis',
+      toolPayload: diag.result.ok ? diag.result.data : undefined,
+      createdAt: Date.now(),
+    });
+  };
+
+  const handleApplyPreset = (presetId: string, label: string) => {
+    setErrorMsg('');
+    const patched = executeTool('patch_profile', {
+      currentInputs: inputs,
+      presetId,
+    });
+    if (!patched.ok) {
+      setErrorMsg(patched.error.message);
+      return;
+    }
+    const nextInputs = (patched.data as { inputs: SimulationInputs }).inputs;
+    onApplyExternalInputs(nextInputs, `✓ ${label} 프리셋 적용`);
+    onAppendMessage({
+      id: makeMsgId(),
+      role: 'user',
+      content: `프리셋 적용: ${label}`,
+      createdAt: Date.now(),
+    });
+    const nextState = advanceInterviewState(interviewState, { type: 'apply_preset', presetId });
+    runDiagnosisAndRecord(nextInputs, nextState, `${label} 1차 진단`);
+  };
+
+  const handleSubmitGuidedSlot = (slot: Tier1Slot) => {
+    setErrorMsg('');
+    let patch: Record<string, unknown> = {};
+    let label = '';
+    if (slot === 'household_age_retirement') {
+      patch = {
+        pension: {
+          hasSpouse: hasSpouseInput,
+          currentAgeSelf: Math.round(ageSelfInput),
+          currentAgeSpouse: Math.round(ageSpouseInput),
+        },
+        transition: {
+          targetRetirementAgeSelf: Math.round(retireAgeInput),
+        },
+      };
+      label = `${hasSpouseInput ? '부부' : '1인'} · 본인 ${Math.round(ageSelfInput)}세 · 은퇴 ${Math.round(retireAgeInput)}세`;
+    } else if (slot === 'monthly_living_expense') {
+      patch = {
+        cashflow: {
+          targetNetMonthlyLivingExpense: Math.max(0, Math.round(livingManInput * 10_000)),
+        },
+      };
+      label = `은퇴 후 순수 월 생활비 ${Math.round(livingManInput).toLocaleString('ko-KR')}만 원`;
+    } else if (slot === 'general_financial_assets') {
+      patch = {
+        asset: {
+          totalInvestment: Math.max(0, Math.round(generalAssetEokInput * 100_000_000)),
+        },
+      };
+      label = `일반 금융자산 ${generalAssetEokInput}억 원`;
+    } else if (slot === 'sheltered_and_severance') {
+      patch = {
+        accounts: {
+          selfIsaBalance: Math.max(0, Math.round(selfIsaManInput * 10_000)),
+          selfPersonalPensionBalance: Math.max(0, Math.round(selfPensionManInput * 10_000)),
+          selfRetirementPensionBalance: Math.max(0, Math.round(selfIrpManInput * 10_000)),
+        },
+        transition: {
+          expectedSeverancePay: Math.max(0, Math.round(severanceManInput * 10_000)),
+        },
+      };
+      label = `절세계좌(ISA ${selfIsaManInput}만 · 연금 ${selfPensionManInput}만 · IRP ${selfIrpManInput}만) · 예상 퇴직금 ${severanceManInput}만 원`;
+    } else if (slot === 'pre_retirement_savings') {
+      patch = {
+        transition: {
+          preRetirementMonthlySavings: Math.max(0, Math.round(monthlySaveManInput * 10_000)),
+        },
+      };
+      label = `은퇴 전 월 저축 ${Math.round(monthlySaveManInput).toLocaleString('ko-KR')}만 원`;
+    } else if (slot === 'housing_profile') {
+      patch = {
+        realEstate: {
+          housingType: housingTypeInput,
+          officiallyAssessedValue:
+            housingTypeInput === 'own' ? Math.max(0, Math.round(houseValueEokInput * 100_000_000)) : 0,
+          leaseDeposit:
+            housingTypeInput === 'rent' ? Math.max(0, Math.round(leaseDepositEokInput * 100_000_000)) : 0,
+          monthlyRent:
+            housingTypeInput === 'rent' ? Math.max(0, Math.round(monthlyRentManInput * 10_000)) : 0,
+        },
+      };
+      label =
+        housingTypeInput === 'own'
+          ? `자가 · 공시가격 ${houseValueEokInput}억 원`
+          : `전월세 · 보증금 ${leaseDepositEokInput}억 / 월세 ${monthlyRentManInput}만 원`;
+    } else if (slot === 'public_pension') {
+      patch = {
+        pension: {
+          expectedMonthlyPensionSelf: Math.max(0, Math.round(npsSelfManInput * 10_000)),
+          expectedMonthlyPensionSpouse: Math.max(0, Math.round(npsSpouseManInput * 10_000)),
+        },
+      };
+      label = `국민연금 예상 월 본인 ${npsSelfManInput}만 원 / 배우자 ${npsSpouseManInput}만 원`;
+    }
+
+    const patched = executeTool('patch_profile', { currentInputs: inputs, patch });
+    if (!patched.ok) {
+      setErrorMsg(patched.error.message);
+      return;
+    }
+    const nextInputs = (patched.data as { inputs: SimulationInputs }).inputs;
+    onApplyExternalInputs(nextInputs, '✓ 입력값 반영됨');
+    onAppendMessage({
+      id: makeMsgId(),
+      role: 'user',
+      content: label,
+      createdAt: Date.now(),
+    });
+
+    const events: InterviewEvent[] = [];
+    if (interviewState.stage === 'welcome') {
+      events.push({ type: 'start_tier1' });
+    }
+    events.push({ type: 'answer_slots', slots: [slot] });
+    const nextState = advanceMultiple(interviewState, events);
+    const nextStatus = getInterviewStatus(nextState);
+
+    if (nextStatus.tier1Complete) {
+      runDiagnosisAndRecord(nextInputs, nextState, '필수 7문항 완료 · 1차 진단');
+    } else {
+      onUpdateInterviewState(nextState);
+      const q = nextStatus.nextQuestion;
+      onAppendMessage({
+        id: makeMsgId(),
+        role: 'assistant',
+        content: q
+          ? `반영되었습니다. 다음 질문 (${q.step}/7): ${q.prompt}${q.caution ? `\n※ ${q.caution}` : ''}`
+          : '반영되었습니다. 이제 "핵심 은퇴 진단"을 실행할 수 있습니다.',
+        toolNames: ['patch_profile'],
+        isDeterministic: true,
+        createdAt: Date.now(),
+      });
+    }
+  };
+
+  const handleRunBranchAction = (branch: Tier2Branch) => {
+    setErrorMsg('');
+    const actionId = BRANCH_TO_ACTION[branch];
+    const entered = advanceInterviewState(interviewState, { type: 'enter_branch', branch });
+    if (!actionId) {
+      const done = advanceInterviewState(entered, { type: 'complete_branch', branch });
+      onUpdateInterviewState(done);
+      if (branch === 'portfolio_stress') {
+        onSwitchToManual(4);
+      } else if (branch === 'estate') {
+        onSwitchToBriefing();
+      }
+      return;
+    }
+    const res = runDeterministicQuickAction(actionId, inputs);
+    const done = advanceInterviewState(entered, { type: 'complete_branch', branch });
+    onUpdateInterviewState(done);
+    onAppendMessage({
+      id: makeMsgId(),
+      role: 'assistant',
+      content: `[${TIER2_BRANCH_LABELS[branch]}]\n${res.summary}`,
+      toolNames: [res.toolName],
+      requiredDisclaimer: LEGAL_DISCLAIMER_KR,
+      isDeterministic: true,
+      quickActionId: actionId,
+      toolPayload: res.result.ok ? res.result.data : undefined,
+      createdAt: Date.now(),
+    });
+  };
+
+  const handleExportScenarioJson = () => {
+    setErrorMsg('');
+    const res = executeTool('export_scenario_json', { inputs });
+    if (!res.ok) {
+      setErrorMsg(res.error.message);
+      return;
+    }
+    const d = res.data as { filename: string; byteLength: number; json: unknown; roundTripVerified: boolean };
+    const blob = new Blob([JSON.stringify(d.json, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = d.filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+
+    let nextState = interviewState;
+    if (status.tier1Complete || interviewState.presetAppliedId) {
+      nextState = advanceInterviewState(nextState, { type: 'mark_exported' });
+    }
+    onUpdateInterviewState(nextState);
+    onAppendMessage({
+      id: makeMsgId(),
+      role: 'assistant',
+      content: `시나리오 JSON 검증 및 다운로드 완료: ${d.filename} (${d.byteLength} bytes, 왕복 오차 0원).`,
+      toolNames: ['export_scenario_json'],
+      isDeterministic: true,
+      quickActionId: 'export_json',
+      createdAt: Date.now(),
+    });
+  };
+
+  const sendToByok = async (text: string) => {
+    if (!byokConfig || !isByokConfigured(byokConfig)) {
+      onOpenByokSettings();
+      return;
+    }
+    setPendingPiiTypes(null);
+    setErrorMsg('');
+    setDraft('');
+    setIsSending(true);
+
+    onAppendMessage({
+      id: makeMsgId(),
+      role: 'user',
+      content: text,
+      createdAt: Date.now(),
+    });
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    let runningState = interviewState;
+    const history = messages
+      .filter((m) => !m.error)
+      .slice(-12)
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    try {
+      const turn = await runByokChatTurn({
+        config: byokConfig,
+        history,
+        userMessage: text,
+        currentInputs: inputs,
+        interviewStatus: getInterviewStatus(runningState),
+        signal: controller.signal,
+        onPatchApplied: (nextInputs, changedFields, _warnings) => {
+          onApplyExternalInputs(nextInputs, '✓ AI 대화로 입력 반영됨');
+          const inferred = inferSlotsFromChangedFields(changedFields);
+          if (runningState.stage === 'welcome' && inferred.length > 0) {
+            runningState = advanceInterviewState(runningState, { type: 'start_tier1' });
+          }
+          if (inferred.length > 0) {
+            runningState = advanceInterviewState(runningState, {
+              type: 'answer_slots',
+              slots: inferred,
+            });
+          }
+          onUpdateInterviewState(runningState);
+        },
+        onToolExecuted: (toolName, result) => {
+          if (toolName === 'run_retirement_diagnosis' && result.ok) {
+            const snap = extractDiagnosisSnapshot(result.data);
+            if (snap) {
+              setLatestDiagnosis(snap);
+              runningState = advanceInterviewState(runningState, {
+                type: 'complete_diagnosis',
+                triggeredBranches: snap.triggeredBranches,
+              });
+              onUpdateInterviewState(runningState);
+            }
+          }
+        },
+      });
+
+      onAppendMessage({
+        id: makeMsgId(),
+        role: 'assistant',
+        content: turn.replyText,
+        toolNames: turn.toolCalls.map((c) => c.name),
+        guardrailWarnings: turn.guardrail.warnings,
+        requiredDisclaimer: turn.guardrail.requiredDisclaimer,
+        createdAt: Date.now(),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '대화 요청에 실패했습니다.';
+      setErrorMsg(msg);
+      onAppendMessage({
+        id: makeMsgId(),
+        role: 'assistant',
+        content: `오류: ${msg}`,
+        error: msg,
+        createdAt: Date.now(),
+      });
+    } finally {
+      abortRef.current = null;
+      setIsSending(false);
+    }
+  };
+
+  const handleChatSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = draft.trim();
+    if (!text || isSending) return;
+    if (!byokReady) {
+      onOpenByokSettings();
+      return;
+    }
+    const pii = checkUserInputPii(text);
+    if (pii.hasPii) {
+      setPendingPiiTypes(pii.detectedTypes.map((t) => PII_TYPE_LABELS[t] ?? t));
+      return;
+    }
+    void sendToByok(text);
+  };
+
+  const activeQuestion = status.nextQuestion ?? TIER1_QUESTIONS[TIER1_QUESTIONS.length - 1];
+
+  return (
+    <section className="ai-chat-panel" aria-label="AI 대화형 설계 온보딩">
+      <header className="ai-chat-header">
+        <div className="ai-chat-title-group">
+          <div className="ai-chat-heading-row">
+            <h2>AI 대화로 은퇴 설계하기</h2>
+            <span className="ai-progress-pill" aria-live="polite">
+              진행률 {status.progressPercent}%
+            </span>
+          </div>
+          <p className="ai-chat-subtitle">
+            모든 수치 계산은 결정론적 1-Won 엔진 도구로 실행됩니다. API 키 없이도 아래 프리셋과 7문항 빠른 입력이 0원으로 동작합니다.
+          </p>
+        </div>
+
+        <div className="ai-chat-header-controls">
+          <WizardLiveChip plan={plan} />
+          <button
+            type="button"
+            className={`btn ai-byok-pill ${byokReady ? 'is-connected' : ''}`}
+            onClick={onOpenByokSettings}
+          >
+            {byokReady
+              ? `🔑 ${BYOK_PROVIDER_LABELS[byokConfig!.provider]} 연결됨`
+              : '🔑 BYOK 키 설정'}
+          </button>
+        </div>
+      </header>
+
+      <div className="ai-progress-track" aria-hidden="true">
+        <div
+          className="ai-progress-fill"
+          style={{ width: `${Math.max(4, Math.min(100, status.progressPercent))}%` }}
+        />
+      </div>
+
+      <div className="ai-pii-banner" role="note">
+        <strong>개인정보 최소화 안내:</strong> {PII_MINIMIZATION_WARNING_KR}
+      </div>
+
+      <div className="ai-preset-strip">
+        <span className="ai-strip-label">빠른 시작 프리셋 (0원 · 즉시 진단)</span>
+        <div className="ai-preset-buttons">
+          {PRESET_SCENARIOS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              className="btn ai-preset-btn"
+              onClick={() => handleApplyPreset(preset.id, preset.label)}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {!status.tier1Complete && activeQuestion && (
+        <div className="ai-guided-card">
+          <div className="ai-guided-head">
+            <span className="ai-guided-step">필수 질문 {activeQuestion.step} / 7</span>
+            <p className="ai-guided-prompt">{activeQuestion.prompt}</p>
+            {activeQuestion.caution && (
+              <p className="ai-guided-caution">※ {activeQuestion.caution}</p>
+            )}
+          </div>
+
+          <div className="ai-guided-inputs">
+            {activeQuestion.slot === 'household_age_retirement' && (
+              <>
+                <label className="ai-inline-field">
+                  <span>가구 유형</span>
+                  <select
+                    value={hasSpouseInput ? 'couple' : 'single'}
+                    onChange={(e) => setHasSpouseInput(e.target.value === 'couple')}
+                  >
+                    <option value="couple">부부</option>
+                    <option value="single">1인 가구</option>
+                  </select>
+                </label>
+                <label className="ai-inline-field">
+                  <span>본인 나이</span>
+                  <input
+                    type="number"
+                    min={20}
+                    max={90}
+                    value={ageSelfInput}
+                    onChange={(e) => setAgeSelfInput(Number(e.target.value))}
+                  />
+                </label>
+                {hasSpouseInput && (
+                  <label className="ai-inline-field">
+                    <span>배우자 나이</span>
+                    <input
+                      type="number"
+                      min={20}
+                      max={90}
+                      value={ageSpouseInput}
+                      onChange={(e) => setAgeSpouseInput(Number(e.target.value))}
+                    />
+                  </label>
+                )}
+                <label className="ai-inline-field">
+                  <span>희망 은퇴 나이</span>
+                  <input
+                    type="number"
+                    min={30}
+                    max={80}
+                    value={retireAgeInput}
+                    onChange={(e) => setRetireAgeInput(Number(e.target.value))}
+                  />
+                </label>
+              </>
+            )}
+
+            {activeQuestion.slot === 'monthly_living_expense' && (
+              <label className="ai-inline-field">
+                <span>순수 월 생활비 (만 원)</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={10}
+                  value={livingManInput}
+                  onChange={(e) => setLivingManInput(Number(e.target.value))}
+                />
+              </label>
+            )}
+
+            {activeQuestion.slot === 'general_financial_assets' && (
+              <label className="ai-inline-field">
+                <span>일반 금융자산 총액 (억 원)</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={0.5}
+                  value={generalAssetEokInput}
+                  onChange={(e) => setGeneralAssetEokInput(Number(e.target.value))}
+                />
+              </label>
+            )}
+
+            {activeQuestion.slot === 'sheltered_and_severance' && (
+              <>
+                <label className="ai-inline-field">
+                  <span>ISA 잔액 (만 원)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={100}
+                    value={selfIsaManInput}
+                    onChange={(e) => setSelfIsaManInput(Number(e.target.value))}
+                  />
+                </label>
+                <label className="ai-inline-field">
+                  <span>연금저축 잔액 (만 원)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={100}
+                    value={selfPensionManInput}
+                    onChange={(e) => setSelfPensionManInput(Number(e.target.value))}
+                  />
+                </label>
+                <label className="ai-inline-field">
+                  <span>IRP 잔액 (만 원)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={100}
+                    value={selfIrpManInput}
+                    onChange={(e) => setSelfIrpManInput(Number(e.target.value))}
+                  />
+                </label>
+                <label className="ai-inline-field">
+                  <span>예상 퇴직금 (만 원)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={500}
+                    value={severanceManInput}
+                    onChange={(e) => setSeveranceManInput(Number(e.target.value))}
+                  />
+                </label>
+              </>
+            )}
+
+            {activeQuestion.slot === 'pre_retirement_savings' && (
+              <label className="ai-inline-field">
+                <span>은퇴 전 월 저축액 (만 원)</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={10}
+                  value={monthlySaveManInput}
+                  onChange={(e) => setMonthlySaveManInput(Number(e.target.value))}
+                />
+              </label>
+            )}
+
+            {activeQuestion.slot === 'housing_profile' && (
+              <>
+                <label className="ai-inline-field">
+                  <span>거주 형태</span>
+                  <select
+                    value={housingTypeInput}
+                    onChange={(e) => setHousingTypeInput(e.target.value as 'own' | 'rent')}
+                  >
+                    <option value="own">자가</option>
+                    <option value="rent">전월세</option>
+                  </select>
+                </label>
+                {housingTypeInput === 'own' ? (
+                  <label className="ai-inline-field">
+                    <span>주택 공시가격 (억 원)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={0.5}
+                      value={houseValueEokInput}
+                      onChange={(e) => setHouseValueEokInput(Number(e.target.value))}
+                    />
+                  </label>
+                ) : (
+                  <>
+                    <label className="ai-inline-field">
+                      <span>전월세 보증금 (억 원)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        step={0.5}
+                        value={leaseDepositEokInput}
+                        onChange={(e) => setLeaseDepositEokInput(Number(e.target.value))}
+                      />
+                    </label>
+                    <label className="ai-inline-field">
+                      <span>월세 (만 원)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        step={10}
+                        value={monthlyRentManInput}
+                        onChange={(e) => setMonthlyRentManInput(Number(e.target.value))}
+                      />
+                    </label>
+                  </>
+                )}
+              </>
+            )}
+
+            {activeQuestion.slot === 'public_pension' && (
+              <>
+                <label className="ai-inline-field">
+                  <span>본인 국민연금 월 (만 원)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={5}
+                    value={npsSelfManInput}
+                    onChange={(e) => setNpsSelfManInput(Number(e.target.value))}
+                  />
+                </label>
+                <label className="ai-inline-field">
+                  <span>배우자 국민연금 월 (만 원)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={5}
+                    value={npsSpouseManInput}
+                    onChange={(e) => setNpsSpouseManInput(Number(e.target.value))}
+                  />
+                </label>
+              </>
+            )}
+
+            <button
+              type="button"
+              className="btn ai-primary-btn"
+              onClick={() => handleSubmitGuidedSlot(activeQuestion.slot)}
+            >
+              반영하고 다음으로
+            </button>
+          </div>
+        </div>
+      )}
+
+      {latestDiagnosis && (
+        <div className="ai-diagnosis-card" role="region" aria-label="1차 진단 요약">
+          <div className="ai-diagnosis-top">
+            <span className="ai-diagnosis-badge">{latestDiagnosis.verdictBadge}</span>
+            <span className="ai-diagnosis-meta tabular-nums">
+              100세 생존확률 <strong>{latestDiagnosis.survivalProbabilityPercent}%</strong> · 잔차{' '}
+              {latestDiagnosis.maxResidual}원
+            </span>
+          </div>
+          <div className="ai-diagnosis-grid tabular-nums">
+            <div>
+              <span>추천 전략</span>
+              <strong>{latestDiagnosis.winnerTitle}</strong>
+            </div>
+            <div>
+              <span>100세 순자산</span>
+              <strong>{latestDiagnosis.finalNetFormatted}</strong>
+            </div>
+            <div>
+              <span>지속가능 월 생활비</span>
+              <strong>{latestDiagnosis.sustainableMonthlyFormatted}</strong>
+            </div>
+          </div>
+          {latestDiagnosis.triggeredBranches.length > 0 && (
+            <div className="ai-branch-actions">
+              <span className="ai-strip-label">추천 심화 점검 (Tier 2)</span>
+              <div className="ai-preset-buttons">
+                {latestDiagnosis.triggeredBranches.map((branch) => (
+                  <button
+                    key={branch}
+                    type="button"
+                    className="btn ai-branch-btn"
+                    onClick={() => handleRunBranchAction(branch)}
+                  >
+                    {TIER2_BRANCH_LABELS[branch]}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          <div className="ai-diagnosis-ctas">
+            <button type="button" className="btn" onClick={handleExportScenarioJson}>
+              JSON 검증·다운로드
+            </button>
+            <button type="button" className="btn" onClick={() => onSwitchToManual(1)}>
+              📝 직접 입력으로 수정
+            </button>
+            <button type="button" className="btn ai-primary-btn" onClick={onSwitchToBriefing}>
+              📊 결과 브리핑 보기 →
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="ai-message-list" role="log" aria-live="polite" aria-label="대화 내역">
+        {messages.length === 0 ? (
+          <div className="ai-empty-state">
+            <p>
+              위 프리셋을 클릭하거나 필수 7문항 빠른 입력을 완료하면 1-Won 정합성 엔진으로 즉시 1차 진단이 생성됩니다.
+            </p>
+            <p className="ai-empty-sub">
+              BYOK API 키를 연결하면 자연어 문장으로 조건 수정·시나리오 비교·세무 절벽 질문을 자유롭게 할 수 있습니다.
+            </p>
+          </div>
+        ) : (
+          messages.map((msg) => (
+            <article
+              key={msg.id}
+              className={`ai-message ai-message--${msg.role} ${msg.error ? 'is-error' : ''}`}
+            >
+              <div className="ai-message-meta">
+                <span>{msg.role === 'user' ? '나' : msg.isDeterministic ? '엔진 진단' : 'AI 코파일럿'}</span>
+                {msg.toolNames && msg.toolNames.length > 0 && (
+                  <span className="ai-tool-tag">{msg.toolNames.join(', ')}</span>
+                )}
+              </div>
+              <p className="ai-message-body">{msg.content}</p>
+              {msg.guardrailWarnings && msg.guardrailWarnings.length > 0 && (
+                <div className="ai-guardrail-warning" role="alert">
+                  <strong>안전 점검 안내:</strong>
+                  <ul>
+                    {msg.guardrailWarnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </article>
+          ))
+        )}
+      </div>
+
+      {pendingPiiTypes && (
+        <div className="ai-pii-confirm" role="alertdialog" aria-label="민감정보 감지 경고">
+          <p>
+            입력문에서 민감 개인정보 패턴(<strong>{pendingPiiTypes.join(', ')}</strong>)이 감지되었습니다. 원문은 화면에 표시하지 않습니다. 정말 전송할까요?
+          </p>
+          <div className="ai-pii-confirm-actions">
+            <button type="button" className="btn" onClick={() => setPendingPiiTypes(null)}>
+              취소하고 수정
+            </button>
+            <button
+              type="button"
+              className="btn ai-danger-btn"
+              onClick={() => void sendToByok(draft.trim())}
+            >
+              위험 이해 후 전송
+            </button>
+          </div>
+        </div>
+      )}
+
+      {errorMsg && (
+        <p className="ai-error-banner" role="alert">
+          {errorMsg}
+        </p>
+      )}
+
+      <form onSubmit={handleChatSubmit} className="ai-composer">
+        <textarea
+          rows={2}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          placeholder={
+            byokReady
+              ? '예: "은퇴 시점을 62세로 늦추고 월 생활비 400만 원으로 비교해 줘"'
+              : '자유 대화는 BYOK 키 설정 후 사용 가능합니다 (위 프리셋·7문항 입력은 키 없이 0원 동작)'
+          }
+          disabled={!byokReady || isSending}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              handleChatSubmit(e);
+            }
+          }}
+        />
+        <div className="ai-composer-actions">
+          {!byokReady ? (
+            <button type="button" className="btn ai-primary-btn" onClick={onOpenByokSettings}>
+              BYOK 키 연결
+            </button>
+          ) : isSending ? (
+            <button
+              type="button"
+              className="btn ai-danger-btn"
+              onClick={() => abortRef.current?.abort()}
+            >
+              응답 중단
+            </button>
+          ) : (
+            <button type="submit" className="btn ai-primary-btn" disabled={!draft.trim()}>
+              전송
+            </button>
+          )}
+        </div>
+      </form>
+
+      <footer className="ai-disclaimer-footer">
+        <p>{LEGAL_DISCLAIMER_KR}</p>
+      </footer>
+    </section>
+  );
+};

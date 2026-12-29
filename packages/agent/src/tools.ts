@@ -96,7 +96,7 @@ export const AGENT_TOOLS: readonly ToolDefinition[] = [
         },
         answeredSlots: {
           type: 'array',
-          items: { type: 'string' },
+          items: { type: 'string', enum: TIER1_SLOTS },
           description: 'Optional Tier 1 interview slots marked as answered.',
         },
         activeBranch: {
@@ -348,9 +348,13 @@ function execPatchProfile(args: Record<string, unknown>) {
     const validSlots: Tier1Slot[] = [];
     for (const s of args.answeredSlots) {
       if (typeof s !== 'string' || !allowedSlots.has(s)) {
+        const slotLabel =
+          typeof s === 'string'
+            ? s.slice(0, 64)
+            : (JSON.stringify(s)?.slice(0, 64) ?? typeof s);
         throw new ValidationError(
           'INVALID_SLOT',
-          `알 수 없는 Tier 1 슬롯 "${String(s)}" 입니다. 허용: ${TIER1_SLOTS.join(', ')}`
+          `알 수 없는 Tier 1 슬롯 "${slotLabel}" 입니다. 허용: ${TIER1_SLOTS.join(', ')}`
         );
       }
       validSlots.push(s as Tier1Slot);
@@ -654,14 +658,16 @@ function execCompareWhatIf(args: Record<string, unknown>) {
         : baseline.depletionAgeSelf !== null && metrics.depletionAgeSelf !== null
           ? metrics.depletionAgeSelf - baseline.depletionAgeSelf
           : null;
-    const depletionTransition: 'none' | 'rescued' | 'new_depletion' | 'shifted' =
+    const depletionTransition: 'none' | 'rescued' | 'new_depletion' | 'shifted' | 'unchanged' =
       baseline.depletionAgeSelf === null && metrics.depletionAgeSelf === null
         ? 'none'
         : baseline.depletionAgeSelf !== null && metrics.depletionAgeSelf === null
           ? 'rescued'
           : baseline.depletionAgeSelf === null && metrics.depletionAgeSelf !== null
             ? 'new_depletion'
-            : 'shifted';
+            : metrics.depletionAgeSelf === baseline.depletionAgeSelf
+              ? 'unchanged'
+              : 'shifted';
 
     return {
       label,

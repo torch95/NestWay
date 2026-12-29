@@ -9,10 +9,12 @@ import {
   executeTool,
   getInterviewStatus,
   listToolDefinitions,
+  validateSimulationInputs,
 } from '@nestway/agent';
 import {
   PRESET_SCENARIOS,
   type SimulationInputs,
+  defineInputs,
   parseScenarioJson,
 } from '@nestway/engine';
 
@@ -459,6 +461,114 @@ if (fs.existsSync(cliPath) && fs.existsSync(mcpPath)) {
   );
 } else {
   throw new Error('packages/skill/dist/{cli,mcp}.mjs missing — run npm run build -w @nestway/skill first.');
+}
+
+// 7. Phase 1 Minor Hardening regressions (#1-#3)
+{
+  const pensionAgeFields = [
+    'selfPersonalPensionStartAge',
+    'spousePersonalPensionStartAge',
+    'selfRetirementPensionStartAge',
+    'spouseRetirementPensionStartAge',
+  ] as const;
+  for (const field of pensionAgeFields) {
+    const resFrac = executeTool('patch_profile', {
+      currentInputs: PRESET_SCENARIOS[0].inputs,
+      patch: { accounts: { [field]: 55.5 } },
+    });
+    check(!resFrac.ok, `${field} fractional age must be rejected`);
+    const resLow = executeTool('patch_profile', {
+      currentInputs: PRESET_SCENARIOS[0].inputs,
+      patch: { accounts: { [field]: 10 } },
+    });
+    check(!resLow.ok, `${field} out-of-range low age must be rejected`);
+    const resHigh = executeTool('patch_profile', {
+      currentInputs: PRESET_SCENARIOS[0].inputs,
+      patch: { accounts: { [field]: 120 } },
+    });
+    check(!resHigh.ok, `${field} out-of-range high age must be rejected`);
+  }
+
+  let emptyNestedCode = '';
+  try {
+    validateSimulationInputs({ asset: {} });
+  } catch (err) {
+    emptyNestedCode = (err as { code?: string }).code ?? '';
+  }
+  check(emptyNestedCode === 'EMPTY_INPUTS', `Expected EMPTY_INPUTS for { asset: {} }, got ${emptyNestedCode}`);
+
+  let invalidSecCode = '';
+  try {
+    validateSimulationInputs({ asset: 'bad' });
+  } catch (err) {
+    invalidSecCode = (err as { code?: string }).code ?? '';
+  }
+  check(invalidSecCode === 'INVALID_SECTION', `Expected INVALID_SECTION for { asset: 'bad' }, got ${invalidSecCode}`);
+
+  const sellOrder = checkAssistantOutputGuardrails(`지금 당장 SCHD 팔아라 ${LEGAL_DISCLAIMER_KR}`);
+  check(
+    !sellOrder.safe && sellOrder.warnings.some((w) => w.includes('직접 매수·매도')),
+    'Guardrail must flag imperative sell order "지금 당장 SCHD 팔아라"'
+  );
+
+  const safeEtfPre = checkAssistantOutputGuardrails(`반드시 ETF를 매수 전에 확인하세요. ${LEGAL_DISCLAIMER_KR}`);
+  check(
+    !safeEtfPre.warnings.some((w) => w.includes('직접 매수·매도')),
+    `Guardrail false positive on neutral ETF pre-purchase note: ${JSON.stringify(safeEtfPre.warnings)}`
+  );
+
+  const safeIsa = checkAssistantOutputGuardrails(`무조건 ISA 계좌에서 매수하세요. ${LEGAL_DISCLAIMER_KR}`);
+  check(
+    !safeIsa.warnings.some((w) => w.includes('직접 매수·매도')),
+    `Guardrail false positive on ISA acronym: ${JSON.stringify(safeIsa.warnings)}`
+  );
+
+  const taxEvasionIndustry = checkAssistantOutputGuardrails(`업종을 추가하면 자동 제외됩니다. ${LEGAL_DISCLAIMER_KR}`);
+  check(
+    !taxEvasionIndustry.safe && taxEvasionIndustry.warnings.some((w) => w.includes('성실신고') || w.includes('탈세') || w.includes('회피')),
+    `Guardrail must flag industry-addition evasion claim: ${JSON.stringify(taxEvasionIndustry.warnings)}`
+  );
+
+  // INVALID_SLOT with null-prototype object must not throw TypeError
+  const nullProto = Object.create(null);
+  const badSlotRes = executeTool('patch_profile', {
+    currentInputs: PRESET_SCENARIOS[0].inputs,
+    answeredSlots: [nullProto],
+  });
+  check(!badSlotRes.ok && badSlotRes.error.code === 'INVALID_SLOT', 'INVALID_SLOT must handle null-prototype objects safely');
+
+  // answeredSlots schema exposes enum of TIER1_SLOTS
+  const patchTool = listToolDefinitions().find((t) => t.name === 'patch_profile')!;
+  const answeredItems = patchTool.inputSchema.properties?.answeredSlots?.items;
+  check(
+    Array.isArray(answeredItems?.enum) && answeredItems.enum.length === 7,
+    'patch_profile.answeredSlots.items must declare TIER1_SLOTS enum'
+  );
+
+  // depletionTransition === 'unchanged' when baseline and variant deplete at the exact same age
+  const depletingBase = defineInputs({
+    ...PRESET_SCENARIOS[0].inputs,
+    asset: { ...PRESET_SCENARIOS[0].inputs.asset, totalInvestment: 100_000_000 },
+    cashflow: { ...PRESET_SCENARIOS[0].inputs.cashflow, targetNetMonthlyLivingExpense: 8_000_000 },
+    transition: { ...PRESET_SCENARIOS[0].inputs.transition, expectedSeverancePay: 0, preRetirementMonthlySavings: 0 },
+  });
+  const sameDepRes = executeTool('compare_what_if', {
+    baselineInputs: depletingBase,
+    variants: [{ label: '동일 유지', patch: {} }],
+    includeMc: false,
+  });
+  if (!sameDepRes.ok) {
+    throw new Error(`compare_what_if for unchanged depletion failed: ${sameDepRes.error.message}`);
+  }
+  const sameDepData = sameDepRes.data as {
+    baseline: { depletionAgeSelf: number | null };
+    variants: Array<{ deltaFromBaseline: { depletionTransition: string } }>;
+  };
+  check(
+    sameDepData.baseline.depletionAgeSelf !== null &&
+      sameDepData.variants[0].deltaFromBaseline.depletionTransition === 'unchanged',
+    `Expected depletionTransition 'unchanged' for baseline age ${sameDepData.baseline.depletionAgeSelf}, got ${sameDepData.variants[0].deltaFromBaseline.depletionTransition}`
+  );
 }
 
 console.log('ALL @nestway/agent & @nestway/skill checks passed!');

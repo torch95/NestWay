@@ -16,7 +16,8 @@
     "noUnusedParameters": false,
     "noFallthroughCasesInSwitch": true,
     "paths": {
-      "@nestway/engine": ["../../packages/engine/src/index.ts"]
+      "@nestway/engine": ["../../packages/engine/src/index.ts"],
+      "@nestway/agent": ["../../packages/agent/src/index.ts"]
     }
   },
   "include": ["src"]

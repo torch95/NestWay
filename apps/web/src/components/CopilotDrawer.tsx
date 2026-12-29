@@ -1,0 +1,391 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  LEGAL_DISCLAIMER_KR,
+  PII_MINIMIZATION_WARNING_KR,
+  type InterviewState,
+  getInterviewStatus,
+} from '@nestway/agent';
+import type { SimulationInputs } from '@nestway/engine';
+import {
+  type ChatMessageItem,
+  type QuickActionId,
+  checkUserInputPii,
+  runByokChatTurn,
+  runDeterministicQuickAction,
+} from '../lib/aiClient';
+import {
+  BYOK_PROVIDER_LABELS,
+  type ByokConfig,
+  isByokConfigured,
+} from '../lib/byokStorage';
+
+export interface CopilotDrawerProps {
+  open: boolean;
+  inputs: SimulationInputs;
+  interviewState: InterviewState;
+  messages: ChatMessageItem[];
+  byokConfig: ByokConfig | null;
+  onClose: () => void;
+  onApplyExternalInputs: (next: SimulationInputs, notice?: string) => void;
+  onAppendMessage: (msg: ChatMessageItem) => void;
+  onOpenByokSettings: () => void;
+  onSwitchToBriefing?: () => void;
+}
+
+const QUICK_ACTIONS: Array<{ id: QuickActionId; label: string }> = [
+  { id: 'diagnosis', label: '핵심 진단' },
+  { id: 'retire_plus_2y', label: '은퇴 +2년 비교' },
+  { id: 'plan_b', label: 'Plan B 레버' },
+  { id: 'hi_dependent_cliff', label: '건보·피부양자 절벽' },
+  { id: 'corporate_tax_cliff', label: '법인·성실신고 점검' },
+];
+
+const PII_TYPE_LABELS: Record<string, string> = {
+  rrn: '주민등록번호 형식',
+  mobile_phone: '휴대전화번호 형식',
+  card_number: '카드번호 형식',
+  bank_account: '계좌번호 형식',
+};
+
+function makeMsgId(): string {
+  return `cp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
+  open,
+  inputs,
+  interviewState,
+  messages,
+  byokConfig,
+  onClose,
+  onApplyExternalInputs,
+  onAppendMessage,
+  onOpenByokSettings,
+  onSwitchToBriefing,
+}) => {
+  const [draft, setDraft] = useState('');
+  const [isSending, setIsSending] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [pendingPiiTypes, setPendingPiiTypes] = useState<string[] | null>(null);
+
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const logEndRef = useRef<HTMLDivElement | null>(null);
+
+  const byokReady = isByokConfigured(byokConfig);
+
+  useEffect(() => {
+    if (!open) return;
+    prevFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const timer = window.setTimeout(() => {
+      closeBtnRef.current?.focus();
+    }, 0);
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('keydown', handleKeyDown);
+      abortRef.current?.abort();
+      prevFocusRef.current?.focus();
+    };
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (open) {
+      logEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [open, messages.length]);
+
+  const handleQuickAction = (actionId: QuickActionId, label: string) => {
+    setErrorMsg('');
+    onAppendMessage({
+      id: makeMsgId(),
+      role: 'user',
+      content: `빠른 점검: ${label}`,
+      createdAt: Date.now(),
+    });
+    const res = runDeterministicQuickAction(actionId, inputs);
+    onAppendMessage({
+      id: makeMsgId(),
+      role: 'assistant',
+      content: `[${res.title}]\n${res.summary}`,
+      toolNames: [res.toolName],
+      requiredDisclaimer: LEGAL_DISCLAIMER_KR,
+      isDeterministic: true,
+      quickActionId: actionId,
+      toolPayload: res.result.ok ? res.result.data : undefined,
+      createdAt: Date.now(),
+    });
+  };
+
+  const sendToByok = async (text: string) => {
+    if (!byokConfig || !isByokConfigured(byokConfig)) {
+      onOpenByokSettings();
+      return;
+    }
+    setPendingPiiTypes(null);
+    setErrorMsg('');
+    setDraft('');
+    setIsSending(true);
+
+    onAppendMessage({
+      id: makeMsgId(),
+      role: 'user',
+      content: text,
+      createdAt: Date.now(),
+    });
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const history = messages
+      .filter((m) => !m.error)
+      .slice(-10)
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    try {
+      const turn = await runByokChatTurn({
+        config: byokConfig,
+        history,
+        userMessage: text,
+        currentInputs: inputs,
+        interviewStatus: getInterviewStatus(interviewState),
+        signal: controller.signal,
+        onPatchApplied: (nextInputs) => {
+          onApplyExternalInputs(nextInputs, '✓ 코파일럿이 입력값을 업데이트했습니다');
+        },
+      });
+      onAppendMessage({
+        id: makeMsgId(),
+        role: 'assistant',
+        content: turn.replyText,
+        toolNames: turn.toolCalls.map((c) => c.name),
+        guardrailWarnings: turn.guardrail.warnings,
+        requiredDisclaimer: turn.guardrail.requiredDisclaimer,
+        createdAt: Date.now(),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '요청에 실패했습니다.';
+      setErrorMsg(msg);
+      onAppendMessage({
+        id: makeMsgId(),
+        role: 'assistant',
+        content: `오류: ${msg}`,
+        error: msg,
+        createdAt: Date.now(),
+      });
+    } finally {
+      abortRef.current = null;
+      setIsSending(false);
+    }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = draft.trim();
+    if (!text || isSending) return;
+    if (!byokReady) {
+      onOpenByokSettings();
+      return;
+    }
+    const pii = checkUserInputPii(text);
+    if (pii.hasPii) {
+      setPendingPiiTypes(pii.detectedTypes.map((t) => PII_TYPE_LABELS[t] ?? t));
+      return;
+    }
+    void sendToByok(text);
+  };
+
+  return (
+    <>
+      {open && (
+        <div
+          className="copilot-backdrop"
+          aria-hidden="true"
+          onClick={onClose}
+        />
+      )}
+      <aside
+        className={`copilot-drawer ${open ? 'is-open' : ''}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label="AI 코파일럿"
+        hidden={!open}
+      >
+        <div className="copilot-header">
+          <div>
+            <p className="copilot-eyebrow">1-Won Exact Copilot</p>
+            <h2 className="copilot-title">AI 코파일럿</h2>
+          </div>
+          <div className="copilot-header-actions">
+            <button
+              type="button"
+              className="btn copilot-key-btn"
+              onClick={onOpenByokSettings}
+              aria-label="BYOK API 키 설정 열기"
+            >
+              {byokReady ? '🔑 연결됨' : '🔑 키 설정'}
+            </button>
+            <button
+              ref={closeBtnRef}
+              type="button"
+              className="btn copilot-close-btn"
+              onClick={onClose}
+              aria-label="AI 코파일럿 닫기"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+
+        <div className="copilot-body">
+          <div className="copilot-quick-section">
+            <span className="copilot-section-label">
+              즉시 실행 점검 (키 없이 0원)
+            </span>
+            <div className="copilot-chip-row">
+              {QUICK_ACTIONS.map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  className="btn copilot-chip"
+                  onClick={() => handleQuickAction(a.id, a.label)}
+                >
+                  {a.label}
+                </button>
+              ))}
+              {onSwitchToBriefing && (
+                <button
+                  type="button"
+                  className="btn copilot-chip"
+                  onClick={() => {
+                    onSwitchToBriefing();
+                    onClose();
+                  }}
+                >
+                  브리핑 보기 →
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="copilot-notice">
+            {PII_MINIMIZATION_WARNING_KR}
+          </div>
+
+          <div className="copilot-messages" role="log" aria-live="polite">
+            {messages.length === 0 ? (
+              <p className="copilot-empty">
+                위 빠른 점검 칩으로 현재 조건을 즉시 진단하거나,{' '}
+                {byokReady
+                  ? `${BYOK_PROVIDER_LABELS[byokConfig!.provider]}로 자유 질문을 입력하세요.`
+                  : 'BYOK 키를 연결해 자연어 상담을 시작하세요.'}
+              </p>
+            ) : (
+              messages.map((msg) => (
+                <article
+                  key={msg.id}
+                  className={`ai-message ai-message--${msg.role} ${msg.error ? 'is-error' : ''}`}
+                >
+                  <div className="ai-message-meta">
+                    <span>
+                      {msg.role === 'user' ? '나' : msg.isDeterministic ? '엔진 점검' : '코파일럿'}
+                    </span>
+                    {msg.toolNames && msg.toolNames.length > 0 && (
+                      <span className="ai-tool-tag">{msg.toolNames.join(', ')}</span>
+                    )}
+                  </div>
+                  <p className="ai-message-body">{msg.content}</p>
+                  {msg.guardrailWarnings && msg.guardrailWarnings.length > 0 && (
+                    <div className="ai-guardrail-warning" role="alert">
+                      <ul>
+                        {msg.guardrailWarnings.map((w, idx) => (
+                          <li key={idx}>{w}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </article>
+              ))
+            )}
+            <div ref={logEndRef} />
+          </div>
+
+          {pendingPiiTypes && (
+            <div className="ai-pii-confirm" role="alertdialog" aria-label="민감정보 감지 경고">
+              <p>
+                민감정보 패턴(<strong>{pendingPiiTypes.join(', ')}</strong>)이 감지되었습니다. 전송할까요?
+              </p>
+              <div className="ai-pii-confirm-actions">
+                <button type="button" className="btn" onClick={() => setPendingPiiTypes(null)}>
+                  취소
+                </button>
+                <button
+                  type="button"
+                  className="btn ai-danger-btn"
+                  onClick={() => void sendToByok(draft.trim())}
+                >
+                  전송
+                </button>
+              </div>
+            </div>
+          )}
+
+          {errorMsg && (
+            <p className="ai-error-banner" role="alert">
+              {errorMsg}
+            </p>
+          )}
+        </div>
+
+        <form onSubmit={handleSubmit} className="copilot-composer">
+          <textarea
+            rows={2}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder={
+              byokReady
+                ? '현재 입력값 기준으로 질문하거나 수정을 요청하세요...'
+                : 'BYOK 키 설정 후 자유 질문이 활성화됩니다'
+            }
+            disabled={!byokReady || isSending}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                handleSubmit(e);
+              }
+            }}
+          />
+          <div className="copilot-composer-row">
+            <span className="copilot-disclaimer-short">참고 시뮬레이션 · 비자문</span>
+            {!byokReady ? (
+              <button type="button" className="btn ai-primary-btn" onClick={onOpenByokSettings}>
+                키 연결
+              </button>
+            ) : isSending ? (
+              <button
+                type="button"
+                className="btn ai-danger-btn"
+                onClick={() => abortRef.current?.abort()}
+              >
+                중단
+              </button>
+            ) : (
+              <button type="submit" className="btn ai-primary-btn" disabled={!draft.trim()}>
+                전송
+              </button>
+            )}
+          </div>
+          <p className="copilot-disclaimer-full">{LEGAL_DISCLAIMER_KR}</p>
+        </form>
+      </aside>
+    </>
+  );
+};
