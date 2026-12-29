@@ -2044,6 +2044,149 @@ async function main() {
     assert(oversizedChunk.every((b) => b === 0), 'Oversized first chunk must be zeroed on 413');
   });
 
+  await test('R5 regression: Buffer toJSON blocked, throwing getters safe, and SSE tool.name/done fields scrubbed', async () => {
+    const secretKey = 'sk-r5-BUFFER_AND_SSE_SECRET_778899';
+    const rawByteArrayJson = JSON.stringify(Array.from(Buffer.from(secretKey, 'utf8')));
+    const proToken = signProToken(TEST_PRO_SECRET, { sub: 'r5-scrub-user', ttlMs: 60_000 });
+    await withServer(
+      {
+        config: {
+          nodeEnv: 'development',
+          allowDevNoTurnstile: true,
+          sessionSecret: TEST_SESSION_SECRET,
+          proTokenSecret: TEST_PRO_SECRET,
+          apiKeys: { gemini: secretKey, openai: '', anthropic: '' },
+        },
+        llmAdapter: {
+          async runTurn(input) {
+            const buf = Buffer.from(secretKey, 'utf8');
+            const bufSub = Buffer.from(`XX${secretKey}YY`, 'utf8').subarray(2, 2 + secretKey.length);
+            const toJsonBuf = { toJSON: () => Buffer.from(secretKey, 'utf8') };
+            const throwingToJsonGetter = {};
+            Object.defineProperty(throwingToJsonGetter, 'toJSON', {
+              get() {
+                throw new Error(`toJSON getter boom ${secretKey}`);
+              },
+            });
+            const throwingPropGetter = {};
+            Object.defineProperty(throwingPropGetter, 'bad', {
+              enumerable: true,
+              get() {
+                throw new Error(`prop getter boom ${secretKey}`);
+              },
+            });
+            input.callbacks?.onTool?.(`tool_${secretKey}` as unknown as 'patch_profile', true, {
+              args: {
+                buf,
+                bufSub,
+                toJsonBuf,
+                throwingToJsonGetter,
+                throwingPropGetter,
+              },
+              result: { ok: true },
+            });
+            return {
+              replyText: 'ok',
+              toolCalls: [{ name: `call_${secretKey}` as unknown as 'patch_profile', ok: true }],
+              guardrail: {
+                safe: true,
+                warnings: [],
+                requiredDisclaimer: `disclaimer_${secretKey}`,
+                detectedPiiTypes: [],
+              },
+              latestInputs: input.currentInputs,
+              roundsUsed: 1,
+            };
+          },
+        },
+      },
+      async (port) => {
+        for (const [path, headers] of [
+          [
+            '/api/ai/onboarding',
+            { 'Content-Type': 'application/json' },
+          ],
+          [
+            '/api/ai/copilot',
+            { 'Content-Type': 'application/json', 'X-NestWay-Pro-Token': proToken },
+          ],
+        ] as const) {
+          const res = await rawRequest(
+            port,
+            'POST',
+            path,
+            headers,
+            JSON.stringify({ userMessage: '테스트' })
+          );
+          assert.equal(res.status, 200, `${path} status`);
+          assert(!res.text.includes(secretKey), `${path} must not leak raw secret`);
+          assert(!res.text.includes(rawByteArrayJson), `${path} must not leak Buffer raw bytes`);
+          const events = parseSseEvents(res.text);
+          const toolEv = events.find((e) => e.event === 'tool');
+          assert(toolEv, `${path} tool event`);
+          assert.equal(toolEv.data.name, 'tool_[REDACTED_KEY]');
+          const args = toolEv.data.args as Record<string, unknown>;
+          assert.equal(args.buf, '[NON_PLAIN_OBJECT]');
+          assert.equal(args.bufSub, '[NON_PLAIN_OBJECT]');
+          assert.equal(args.toJsonBuf, '[NON_PLAIN_OBJECT]');
+          assert.equal(args.throwingToJsonGetter, '[UNSERIALIZABLE]');
+          assert.equal(args.throwingPropGetter, '[UNSERIALIZABLE]');
+          const doneEv = events.find((e) => e.event === 'done');
+          assert(doneEv, `${path} done event`);
+          assert.deepEqual(doneEv.data.toolCalls, [{ name: 'call_[REDACTED_KEY]', ok: true }]);
+          assert.equal(doneEv.data.requiredDisclaimer, 'disclaimer_[REDACTED_KEY]');
+        }
+      }
+    );
+  });
+
+  await test('R5 regression: aiClient meta.result.ok consistent when ev.data.ok !== true and result.ok === true', async () => {
+    for (const dataJson of [
+      '{"name":"run_retirement_diagnosis","ok":false,"result":{"ok":true}}',
+      '{"name":"run_retirement_diagnosis","ok":"true","result":{"ok":true}}',
+      '{"name":"run_retirement_diagnosis","result":{"ok":true}}',
+    ]) {
+      const toolEvents: Array<{ ok: boolean; resultOk?: boolean }> = [];
+      const sseStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(
+              `event: tool\ndata: ${dataJson}\n\n` + 'event: done\ndata: {"reply":"ok"}\n\n'
+            )
+          );
+          controller.close();
+        },
+      });
+      const turn = await runProxyChatTurn({
+        endpoint: 'copilot',
+        history: [],
+        userMessage: '진단',
+        currentInputs: DEFAULT_SIMULATION_INPUTS,
+        proToken: 'dummy',
+        onTool: (_name, ok, meta) => toolEvents.push({ ok, resultOk: meta?.result?.ok }),
+        fetchImpl: (async () =>
+          ({
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'Content-Type': 'text/event-stream' }),
+            body: sseStream,
+          }) as Response) as typeof fetch,
+      });
+      assert.equal(turn.toolCalls[0]?.ok, false, `toolCalls ok for ${dataJson}`);
+      assert.equal(toolEvents[0]?.ok, false, `onTool ok for ${dataJson}`);
+      assert.equal(toolEvents[0]?.resultOk, false, `meta.result.ok for ${dataJson}`);
+    }
+  });
+
+  await test('R5 regression: scrubSecret JSON-escaped slash and combined unicode+%xx hex matching', () => {
+    assert.equal(scrubSecret('{"k":"sk\\/a+b"}', 'sk/a+b'), '{"k":"[REDACTED_KEY]"}');
+    assert.equal(
+      scrubSecret('uni=sk\\u002b1\\u002f2\\u003d3%2b4', 'sk+1/2=3%2B4'),
+      'uni=[REDACTED_KEY]'
+    );
+    assert.equal(scrubSecret('hello abc%def world', 'ABC%DEF'), 'hello abc%def world');
+  });
+
   console.log(`Phase 3 API tests passed (${passed} checks).`);
 }
 

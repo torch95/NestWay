@@ -65,16 +65,20 @@ function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function percentEncodedHexPattern(part: string): string {
+  const h1 = part[1];
+  const h2 = part[2];
+  const c1 = /[a-fA-F]/.test(h1) ? `[${h1.toLowerCase()}${h1.toUpperCase()}]` : h1;
+  const c2 = /[a-fA-F]/.test(h2) ? `[${h2.toLowerCase()}${h2.toUpperCase()}]` : h2;
+  return `%${c1}${c2}`;
+}
+
 function buildPercentEncodedRegex(variant: string): RegExp {
   const pattern = variant
     .split(/(%[0-9a-fA-F]{2})/g)
     .map((part) => {
       if (/^%[0-9a-fA-F]{2}$/.test(part)) {
-        const h1 = part[1];
-        const h2 = part[2];
-        const c1 = /[a-fA-F]/.test(h1) ? `[${h1.toLowerCase()}${h1.toUpperCase()}]` : h1;
-        const c2 = /[a-fA-F]/.test(h2) ? `[${h2.toLowerCase()}${h2.toUpperCase()}]` : h2;
-        return `%${c1}${c2}`;
+        return percentEncodedHexPattern(part);
       }
       return escapeRegex(part);
     })
@@ -94,7 +98,12 @@ export function scrubSecret(text: string, secret: string): string {
   variants.add(key);
   variants.add(key.replace(/ /g, '+'));
   const jsonEscaped = JSON.stringify(key).slice(1, -1);
-  if (jsonEscaped) variants.add(jsonEscaped);
+  if (jsonEscaped) {
+    variants.add(jsonEscaped);
+    if (jsonEscaped.includes('/')) {
+      variants.add(jsonEscaped.replace(/\//g, '\\/'));
+    }
+  }
   const uriEncoded = encodeURI(key);
   if (uriEncoded) {
     variants.add(uriEncoded);
@@ -120,11 +129,14 @@ export function scrubSecret(text: string, secret: string): string {
   }
   if (jsonEscaped && /[+/=]/.test(jsonEscaped)) {
     const unicodePattern = jsonEscaped
-      .split(/([+/=])/g)
+      .split(/([+/=]|%[0-9a-fA-F]{2})/g)
       .map((part) => {
         if (part === '+') return '(?:\\+|\\\\u002[bB])';
-        if (part === '/') return '(?:/|\\\\u002[fF])';
+        if (part === '/') return '(?:/|\\\\/|\\\\u002[fF])';
         if (part === '=') return '(?:=|\\\\u003[dD])';
+        if (/^%[0-9a-fA-F]{2}$/.test(part)) {
+          return percentEncodedHexPattern(part);
+        }
         return escapeRegex(part);
       })
       .join('');
@@ -624,7 +636,9 @@ export async function readBodyLimited(
     let ended = false;
 
     const clearChunks = () => {
-      for (const c of chunks) c.fill(0);
+      for (const c of chunks) {
+        if (typeof c.fill === 'function') c.fill(0);
+      }
       chunks.length = 0;
     };
 

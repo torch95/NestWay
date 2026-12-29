@@ -114,10 +114,19 @@ function scrubValueSecrets(
   if (depth >= 16) return '[MAX_DEPTH]';
   if (seen.has(value)) return '[CIRCULAR_OR_SHARED]';
   seen.add(value);
-  if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    return '[NON_PLAIN_OBJECT]';
+  }
+  let toJsonFn: unknown;
+  try {
+    toJsonFn = (value as { toJSON?: unknown }).toJSON;
+  } catch {
+    return '[UNSERIALIZABLE]';
+  }
+  if (typeof toJsonFn === 'function') {
     let serialized: unknown;
     try {
-      serialized = (value as { toJSON: () => unknown }).toJSON();
+      serialized = (toJsonFn as () => unknown).call(value);
     } catch {
       return '[UNSERIALIZABLE]';
     }
@@ -134,7 +143,13 @@ function scrubValueSecrets(
     return '[NON_PLAIN_OBJECT]';
   }
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+  let entries: Array<[string, unknown]>;
+  try {
+    entries = Object.entries(value as Record<string, unknown>);
+  } catch {
+    return '[UNSERIALIZABLE]';
+  }
+  for (const [k, v] of entries) {
     const safeKey = scrubSecret(k, secret);
     if (UNSAFE_OBJECT_KEYS.has(safeKey)) continue;
     Object.defineProperty(out, safeKey, {
@@ -527,7 +542,7 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
           callbacks: {
             onTool: (name, ok, meta) =>
               writeSseEvent(res, 'tool', {
-                name,
+                name: scrubSecret(name, route.apiKey),
                 ok,
                 ...(meta?.args ? { args: scrubValueSecrets(meta.args, route.apiKey) } : {}),
                 ...(meta?.result ? { result: scrubValueSecrets(meta.result, route.apiKey) } : {}),
@@ -543,9 +558,9 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
         });
         writeSseEvent(res, 'done', {
           reply: scrubSecret(output.replyText, route.apiKey),
-          toolCalls: output.toolCalls,
+          toolCalls: scrubValueSecrets(output.toolCalls, route.apiKey),
           guardrailWarnings: scrubValueSecrets(output.guardrail.warnings, route.apiKey),
-          requiredDisclaimer: output.guardrail.requiredDisclaimer,
+          requiredDisclaimer: scrubSecret(output.guardrail.requiredDisclaimer, route.apiKey),
           latestInputs: scrubValueSecrets(output.latestInputs, route.apiKey),
         });
       } catch (err) {
@@ -661,7 +676,7 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
           callbacks: {
             onTool: (name, ok, meta) =>
               writeSseEvent(res, 'tool', {
-                name,
+                name: scrubSecret(name, route.apiKey),
                 ok,
                 ...(meta?.args ? { args: scrubValueSecrets(meta.args, route.apiKey) } : {}),
                 ...(meta?.result ? { result: scrubValueSecrets(meta.result, route.apiKey) } : {}),
@@ -677,9 +692,9 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
         });
         writeSseEvent(res, 'done', {
           reply: scrubSecret(output.replyText, route.apiKey),
-          toolCalls: output.toolCalls,
+          toolCalls: scrubValueSecrets(output.toolCalls, route.apiKey),
           guardrailWarnings: scrubValueSecrets(output.guardrail.warnings, route.apiKey),
-          requiredDisclaimer: output.guardrail.requiredDisclaimer,
+          requiredDisclaimer: scrubSecret(output.guardrail.requiredDisclaimer, route.apiKey),
           latestInputs: scrubValueSecrets(output.latestInputs, route.apiKey),
         });
       } catch (err) {

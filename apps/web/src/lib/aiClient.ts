@@ -1287,7 +1287,7 @@ export async function runProxyChatTurn(params: ProxyChatTurnParams): Promise<Pro
                 ...(resultRec
                   ? {
                       result: {
-                        ok: hasOwnResultOk ? resultRec.ok === true : toolOk,
+                        ok: toolOk,
                         ...(typeof resultRec.appliedPresetId === 'string'
                           ? { appliedPresetId: resultRec.appliedPresetId }
                           : {}),
