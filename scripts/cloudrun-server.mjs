@@ -50,12 +50,19 @@ apiChild.on('exit', (code, signal) => {
   }
 });
 
-function sendJson(res, status, payload) {
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'SAMEORIGIN',
+};
+
+function sendJson(res, status, payload, extraHeaders = {}) {
   if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
   res.writeHead(status, {
+    ...SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': String(Buffer.byteLength(body, 'utf8')),
+    ...extraHeaders,
   });
   res.end(body);
 }
@@ -82,21 +89,40 @@ function proxyToApi(req, res) {
         return;
       }
       res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
+      if (typeof res.flushHeaders === 'function') {
+        res.flushHeaders();
+      }
+      upstreamRes.on('error', () => {
+        if (!res.destroyed) res.destroy();
+      });
+      upstreamRes.on('close', () => {
+        if (!upstreamRes.complete) {
+          if (!res.destroyed) res.destroy();
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
       upstreamRes.pipe(res);
     }
   );
 
   upstreamReq.on('error', () => {
     if (!res.headersSent) {
-      sendJson(res, 502, {
-        code: 'API_UPSTREAM_UNAVAILABLE',
-        message: 'AI API 서버에 연결할 수 없습니다.',
-      });
-    } else if (!res.writableEnded) {
-      res.end();
+      sendJson(
+        res,
+        502,
+        {
+          code: 'API_UPSTREAM_UNAVAILABLE',
+          message: 'AI/OCR API 서버에 연결할 수 없습니다.',
+        },
+        { 'Cache-Control': 'no-store' }
+      );
+    } else if (!res.destroyed) {
+      res.destroy();
     }
   });
 
+  req.on('error', () => upstreamReq.destroy());
   res.on('close', () => {
     if (!res.writableEnded) {
       upstreamReq.destroy();
@@ -126,6 +152,7 @@ function serveStaticFile(req, res, filePath, isIndexFallback = false) {
         : 'public, max-age=3600';
 
   res.writeHead(200, {
+    ...SECURITY_HEADERS,
     'Content-Type': contentType,
     'Content-Length': String(stat.size),
     'Cache-Control': cacheControl,
@@ -158,40 +185,84 @@ const server = createServer((req, res) => {
     return;
   }
 
-  if (pathname === '/api/ai' || pathname.startsWith('/api/ai/')) {
+  if (
+    pathname === '/api/ai' ||
+    pathname.startsWith('/api/ai/') ||
+    pathname === '/api/ocr' ||
+    pathname.startsWith('/api/ocr/')
+  ) {
     proxyToApi(req, res);
+    return;
+  }
+
+  if (pathname === '/api/health') {
+    if ((req.method || 'GET').toUpperCase() !== 'GET') {
+      sendJson(
+        res,
+        405,
+        { code: 'METHOD_NOT_ALLOWED', message: 'GET 메서드만 지원합니다.' },
+        { 'Cache-Control': 'no-store' }
+      );
+      return;
+    }
+    sendJson(res, 200, { status: 'ok', port: PUBLIC_PORT }, { 'Cache-Control': 'no-store' });
     return;
   }
 
   if (pathname === '/api/etf/list') {
     if ((req.method || 'GET').toUpperCase() !== 'GET') {
-      sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', message: 'GET 메서드만 지원합니다.' });
+      sendJson(
+        res,
+        405,
+        { code: 'METHOD_NOT_ALLOWED', message: 'GET 메서드만 지원합니다.' },
+        { 'Cache-Control': 'no-store' }
+      );
       return;
     }
     let urlObj;
     try {
       urlObj = new URL(rawUrl, 'http://localhost');
     } catch {
-      sendJson(res, 400, { code: 'BAD_REQUEST', message: '잘못된 요청 경로입니다.' });
+      sendJson(
+        res,
+        400,
+        { code: 'BAD_REQUEST', message: '잘못된 요청 경로입니다.' },
+        { 'Cache-Control': 'no-store' }
+      );
       return;
     }
     const q = (urlObj.searchParams.get('q') || urlObj.searchParams.get('query') || '').trim() || null;
     const rawMarket = (urlObj.searchParams.get('market') || 'ALL').trim().toUpperCase();
     const market = rawMarket === 'KR' ? 'KRX' : rawMarket;
     if (!['ALL', 'US', 'KRX'].includes(market)) {
-      sendJson(res, 400, { code: 'INVALID_QUERY', message: "market must be one of ('ALL', 'US', 'KRX')" });
+      sendJson(
+        res,
+        400,
+        { code: 'INVALID_QUERY', message: "market must be one of ('ALL', 'US', 'KRX')" },
+        { 'Cache-Control': 'no-store' }
+      );
       return;
     }
     const category = (urlObj.searchParams.get('category') || 'ALL').trim().toUpperCase();
     if (!['ALL', 'INDEX', 'DIVIDEND', 'COVERED_CALL', 'BOND_GOLD'].includes(category)) {
-      sendJson(res, 400, { code: 'INVALID_QUERY', message: "category must be one of ('ALL', 'INDEX', 'DIVIDEND', 'COVERED_CALL', 'BOND_GOLD')" });
+      sendJson(
+        res,
+        400,
+        { code: 'INVALID_QUERY', message: "category must be one of ('ALL', 'INDEX', 'DIVIDEND', 'COVERED_CALL', 'BOND_GOLD')" },
+        { 'Cache-Control': 'no-store' }
+      );
       return;
     }
     const rawLimit = (urlObj.searchParams.get('limit') || '').trim();
     let limit = 100;
     if (rawLimit) {
       if (!/^\d+$/.test(rawLimit) || Number(rawLimit) <= 0) {
-        sendJson(res, 400, { code: 'INVALID_QUERY', message: 'limit must be a positive integer' });
+        sendJson(
+          res,
+          400,
+          { code: 'INVALID_QUERY', message: 'limit must be a positive integer' },
+          { 'Cache-Control': 'no-store' }
+        );
         return;
       }
       limit = Math.min(Number(rawLimit), 300);
@@ -201,16 +272,31 @@ const server = createServer((req, res) => {
     if (rawTickers) {
       tickers = rawTickers.split(',').map((t) => t.trim().toUpperCase()).filter(Boolean);
       if (tickers.length === 0 || tickers.length > 20 || tickers.some((t) => !/^[A-Z0-9.-]{1,12}$/.test(t))) {
-        sendJson(res, 400, { code: 'INVALID_QUERY', message: 'tickers must contain 1..20 valid symbols' });
+        sendJson(
+          res,
+          400,
+          { code: 'INVALID_QUERY', message: 'tickers must contain 1..20 valid symbols' },
+          { 'Cache-Control': 'no-store' }
+        );
         return;
       }
     }
-    sendJson(res, 200, queryBuiltinEtfCatalog({ q, market, category, limit, tickers }));
+    sendJson(
+      res,
+      200,
+      queryBuiltinEtfCatalog({ q, market, category, limit, tickers }),
+      { 'Cache-Control': 'no-store' }
+    );
     return;
   }
 
   if (pathname.startsWith('/api/')) {
-    sendJson(res, 404, { code: 'NOT_FOUND', message: '지원하지 않는 API 경로입니다.' });
+    sendJson(
+      res,
+      404,
+      { code: 'NOT_FOUND', message: '지원하지 않는 API 경로입니다.' },
+      { 'Cache-Control': 'no-store' }
+    );
     return;
   }
 
@@ -218,6 +304,13 @@ const server = createServer((req, res) => {
   if (method !== 'GET' && method !== 'HEAD') {
     sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', message: 'GET/HEAD 메서드만 지원합니다.' });
     return;
+  }
+
+  if (pathname === '/favicon.ico' || pathname === '/favicon.svg') {
+    const faviconSvg = resolve(webDistDir, 'favicon.svg');
+    if (serveStaticFile(req, res, faviconSvg, false)) {
+      return;
+    }
   }
 
   let decodedPath = pathname;

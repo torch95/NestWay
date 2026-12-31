@@ -14,6 +14,8 @@ import {
 export interface ByokSettingsModalProps {
   open: boolean;
   config: ByokConfig | null;
+  proToken?: string | null;
+  onChangeProToken?: (next: string | null) => void;
   onClose: () => void;
   onChangeConfig: (next: ByokConfig | null) => void;
 }
@@ -21,12 +23,16 @@ export interface ByokSettingsModalProps {
 export const ByokSettingsModal: React.FC<ByokSettingsModalProps> = ({
   open,
   config,
+  proToken = null,
+  onChangeProToken,
   onClose,
   onChangeConfig,
 }) => {
   const [provider, setProvider] = useState<ByokProvider>(config?.provider ?? 'gemini');
   const [model, setModel] = useState<string>(config?.model ?? DEFAULT_BYOK_MODELS.gemini);
   const [apiKey, setApiKey] = useState<string>(config?.apiKey ?? '');
+  const [proTokenInput, setProTokenInput] = useState<string>(proToken ?? '');
+  const [proTokenStatus, setProTokenStatus] = useState<string>('');
   const [error, setError] = useState<string>('');
   const [statusMsg, setStatusMsg] = useState<string>('');
 
@@ -36,9 +42,11 @@ export const ByokSettingsModal: React.FC<ByokSettingsModalProps> = ({
   const saveTimerRef = useRef<number | null>(null);
   const onCloseRef = useRef(onClose);
   const configRef = useRef(config);
+  const proTokenRef = useRef(proToken);
 
   onCloseRef.current = onClose;
   configRef.current = config;
+  proTokenRef.current = proToken;
 
   useEffect(() => {
     if (!open) return;
@@ -49,6 +57,8 @@ export const ByokSettingsModal: React.FC<ByokSettingsModalProps> = ({
     setProvider(nextProvider);
     setModel(currentConfig?.model ?? DEFAULT_BYOK_MODELS[nextProvider]);
     setApiKey(currentConfig?.apiKey ?? '');
+    setProTokenInput(proTokenRef.current ?? '');
+    setProTokenStatus('');
     setError('');
     setStatusMsg('');
 
@@ -266,6 +276,62 @@ export const ByokSettingsModal: React.FC<ByokSettingsModalProps> = ({
             </div>
           </div>
         </form>
+
+        {onChangeProToken && (
+          <section className="pro-token-section" aria-label="서버 Pro 토큰 설정">
+            <h3 className="pro-token-title">서버 Pro 토큰 연결 (선택)</h3>
+            <p className="pro-token-desc">
+              BYOK 키 없이 서버에 연결된 프로젝트 API 키로 무제한 AI 코파일럿 및 캡처 OCR을 사용할 때
+              발급받은 서명 토큰을 입력하세요. (현재 탭 <code>sessionStorage</code>에만 임시 저장)
+            </p>
+            <label className="byok-field">
+              <span>Pro 토큰</span>
+              <input
+                type="password"
+                value={proTokenInput}
+                onChange={(e) => {
+                  setProTokenInput(e.target.value);
+                  setProTokenStatus('');
+                }}
+                placeholder="서명된 Pro 토큰 붙여넣기"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            {proTokenStatus && (
+              <p className="byok-feedback is-ok" role="status">
+                {proTokenStatus}
+              </p>
+            )}
+            <div className="pro-token-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={!proToken && !proTokenInput}
+                onClick={() => {
+                  onChangeProToken(null);
+                  setProTokenInput('');
+                  setProTokenStatus('Pro 토큰을 삭제했습니다.');
+                }}
+              >
+                토큰 삭제
+              </button>
+              <button
+                type="button"
+                className="btn byok-save-btn"
+                disabled={!proTokenInput.trim()}
+                onClick={() => {
+                  const trimmed = proTokenInput.trim();
+                  if (!trimmed) return;
+                  onChangeProToken(trimmed);
+                  setProTokenStatus('Pro 토큰이 현재 탭에 적용되었습니다.');
+                }}
+              >
+                토큰 저장
+              </button>
+            </div>
+          </section>
+        )}
       </div>
     </div>
   );

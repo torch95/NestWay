@@ -958,6 +958,7 @@ export interface ProxyHealth {
   };
   ocrAvailable: boolean;
   turnstileRequired: boolean;
+  turnstileSiteKey?: string | null;
   devMode: boolean;
 }
 
@@ -1163,6 +1164,10 @@ export async function fetchProxyHealth(
       },
       ocrAvailable: Boolean(data.ocrAvailable),
       turnstileRequired: Boolean(data.turnstileRequired),
+      turnstileSiteKey:
+        typeof data.turnstileSiteKey === 'string' && data.turnstileSiteKey.trim()
+          ? data.turnstileSiteKey.trim()
+          : null,
       devMode: Boolean(data.devMode),
     };
   } catch {

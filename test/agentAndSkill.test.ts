@@ -666,6 +666,108 @@ if (fs.existsSync(cliPath) && fs.existsSync(mcpPath)) {
     !throwRes.ok && throwRes.error.code === 'INVALID_SLOT',
     `Throwing toJSON() answeredSlots item must yield INVALID_SLOT, got ${JSON.stringify(throwRes)}`
   );
+  // v2 audit regression: patch_profile auto-rebalances holdings proportionally when totals change
+  {
+    const base = PRESET_SCENARIOS[0].inputs;
+    const rebalanced = executeTool('patch_profile', {
+      currentInputs: base,
+      patch: { asset: { totalInvestment: 1_500_000_000 } },
+    });
+    check(rebalanced.ok, 'patch_profile totalInvestment update should succeed');
+    if (rebalanced.ok) {
+      const next = (rebalanced.data as { inputs: typeof base }).inputs;
+      const sumAmt = (next.asset.holdings ?? []).reduce((s, h) => s + h.amount, 0);
+      check(
+        sumAmt === 1_500_000_000,
+        `asset.holdings must auto-rebalance to 15억, got ${sumAmt}`
+      );
+    }
+
+    const customHolding = [
+      {
+        ticker: 'VOO',
+        name: 'Vanguard S&P 500 ETF',
+        market: 'US' as const,
+        amount: 200_000_000,
+        category: 'US_INDEX',
+        expenseRatio: 0.03,
+        actualExpenseRatio: 0.03,
+        dividendYield: 1.4,
+        dividendCycle: 'Quarterly' as const,
+        expectedGrowthRate: 8.5,
+        productType: 'overseas_direct' as const,
+      },
+    ];
+    const explicit = executeTool('patch_profile', {
+      currentInputs: base,
+      patch: { asset: { totalInvestment: 1_500_000_000, holdings: customHolding } },
+    });
+    check(explicit.ok, 'explicit holdings patch should succeed');
+    if (explicit.ok) {
+      const next = (explicit.data as { inputs: typeof base }).inputs;
+      check(
+        next.asset.holdings?.length === 1 && next.asset.holdings[0].amount === 200_000_000,
+        'explicit holdings array must NOT be overwritten by auto-rebalance'
+      );
+    }
+
+    const shBase = {
+      ...base,
+      accounts: {
+        ...base.accounts,
+        shelteredHoldings: [
+          {
+            ticker: '360750',
+            name: 'TIGER 미국S&P500',
+            market: 'KRX' as const,
+            amount: 100_000_000,
+            category: 'US_INDEX',
+            expenseRatio: 0.07,
+            actualExpenseRatio: 0.17,
+            dividendYield: 1.35,
+            dividendCycle: 'Quarterly' as const,
+            expectedGrowthRate: 8.5,
+            productType: 'domestic_listed' as const,
+          },
+          {
+            ticker: '273130',
+            name: 'KODEX 종합채권',
+            market: 'KRX' as const,
+            amount: 100_000_000,
+            category: 'BOND',
+            expenseRatio: 0.045,
+            actualExpenseRatio: 0.07,
+            dividendYield: 3.4,
+            dividendCycle: 'Quarterly' as const,
+            expectedGrowthRate: 0.8,
+            productType: 'domestic_listed' as const,
+          },
+        ],
+      },
+    };
+    const shPatch = executeTool('patch_profile', {
+      currentInputs: shBase,
+      patch: { accounts: { selfIsaBalance: 80_000_000 } },
+    });
+    check(shPatch.ok, 'sheltered balance patch should succeed');
+    if (shPatch.ok) {
+      const next = (shPatch.data as { inputs: typeof base }).inputs;
+      const expectedTotal =
+        (next.accounts.selfIsaBalance || 0) +
+        (next.accounts.selfPersonalPensionBalance || 0) +
+        (next.accounts.selfRetirementPensionBalance || 0) +
+        ((next.pension.hasSpouse ?? true)
+          ? (next.accounts.spouseIsaBalance || 0) +
+            (next.accounts.spousePersonalPensionBalance || 0) +
+            (next.accounts.spouseRetirementPensionBalance || 0)
+          : 0);
+      const sumSh = (next.accounts.shelteredHoldings ?? []).reduce((s, h) => s + h.amount, 0);
+      check(
+        sumSh === expectedTotal,
+        `shelteredHoldings must auto-rebalance to ${expectedTotal}, got ${sumSh}`
+      );
+    }
+  }
 }
 
 console.log('ALL @nestway/agent & @nestway/skill checks passed!');

@@ -139,6 +139,7 @@ async function main() {
           proTokenSecret: TEST_PRO_SECRET,
           apiKeys: { gemini: TEST_GEMINI_KEY, openai: '', anthropic: '' },
           turnstileSecretKey: 'turnstile-secret-never-leak',
+          turnstileSiteKey: '0x4AAAAAAATestPublicSiteKey',
           onboardingMaxTurns: 12,
         },
       },
@@ -158,6 +159,7 @@ async function main() {
         assert.deepEqual(json.providersConfigured, { gemini: true, openai: false, anthropic: false });
         assert.equal(json.ocrAvailable, true);
         assert.equal(json.turnstileRequired, true);
+        assert.equal(json.turnstileSiteKey, '0x4AAAAAAATestPublicSiteKey');
       }
     );
   });

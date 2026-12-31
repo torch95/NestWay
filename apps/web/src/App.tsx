@@ -20,9 +20,11 @@ import {
 } from './lib/aiClient';
 import { type ByokConfig, loadByokConfig } from './lib/byokStorage';
 import {
+  clearProToken,
   clearProxySessionToken,
   loadProToken,
   loadProxySessionToken,
+  saveProToken,
   saveProxySessionToken,
 } from './lib/proxyStorage';
 
@@ -62,7 +64,7 @@ export const App: React.FC = () => {
     loadProxySessionToken()
   );
   const [proxyTurnInfo, setProxyTurnInfo] = useState<ProxyTurnInfo | null>(null);
-  const [proToken] = useState<string | null>(() => loadProToken());
+  const [proToken, setProToken] = useState<string | null>(() => loadProToken());
   const [interviewState, setInterviewState] = useState<InterviewState>(() => createInterviewState());
   const [chatMessages, setChatMessages] = useState<ChatMessageItem[]>([]);
   const noticeTimerRef = useRef<number | null>(null);
@@ -159,6 +161,17 @@ export const App: React.FC = () => {
     setProxySessionToken(null);
     setProxyTurnInfo(null);
     clearProxySessionToken();
+  }, []);
+
+  const handleChangeProToken = useCallback((next: string | null) => {
+    const trimmed = typeof next === 'string' ? next.trim() : '';
+    if (trimmed) {
+      saveProToken(trimmed);
+      setProToken(trimmed);
+    } else {
+      clearProToken();
+      setProToken(null);
+    }
   }, []);
 
   useEffect(() => {
@@ -460,8 +473,10 @@ export const App: React.FC = () => {
                   onChangeInputs={setInputs}
                   onBackToWizard={() => setAppMode('wizard')}
                   onJumpToWizardStep={(step) => {
+                    setWizardSubMode('manual');
                     setWizardStep(step);
                     setAppMode('wizard');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
                   }}
                 />
               </main>
@@ -494,6 +509,8 @@ export const App: React.FC = () => {
       <ByokSettingsModal
         open={byokModalOpen}
         config={byokConfig}
+        proToken={proToken}
+        onChangeProToken={handleChangeProToken}
         onClose={closeByokModal}
         onChangeConfig={setByokConfig}
       />

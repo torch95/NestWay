@@ -136,6 +136,7 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [pendingPiiTypes, setPendingPiiTypes] = useState<string[] | null>(null);
   const [turnstileTokenInput, setTurnstileTokenInput] = useState('');
+  const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
   const [ocrPreview, setOcrPreview] = useState<OcrExtractResponse | null>(null);
   const ocrFileInputRef = useRef<HTMLInputElement | null>(null);
   const [hasDiagnosis, setHasDiagnosis] = useState<boolean>(() => {
@@ -211,6 +212,77 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
       ocrAbortRef.current?.abort();
     };
   }, []);
+
+  const turnstileSiteKey = proxyHealth?.turnstileSiteKey?.trim() || '';
+  const shouldRenderTurnstileWidget = Boolean(
+    proxyHealth?.turnstileRequired && !proxySessionToken && !byokReady && turnstileSiteKey
+  );
+
+  useEffect(() => {
+    if (!shouldRenderTurnstileWidget) return;
+    const win = window as unknown as {
+      turnstile?: {
+        render: (
+          el: HTMLElement,
+          opts: {
+            sitekey: string;
+            callback: (token: string) => void;
+            'expired-callback'?: () => void;
+            'error-callback'?: () => void;
+          }
+        ) => string;
+        remove?: (widgetId: string) => void;
+      };
+    };
+    let cancelled = false;
+    let widgetId: string | null = null;
+
+    const mountWidget = () => {
+      if (cancelled || !turnstileContainerRef.current || !win.turnstile?.render) return;
+      turnstileContainerRef.current.innerHTML = '';
+      widgetId = win.turnstile.render(turnstileContainerRef.current, {
+        sitekey: turnstileSiteKey,
+        callback: (token) => {
+          if (!cancelled) setTurnstileTokenInput(token);
+        },
+        'expired-callback': () => {
+          if (!cancelled) setTurnstileTokenInput('');
+        },
+        'error-callback': () => {
+          if (!cancelled) setTurnstileTokenInput('');
+        },
+      });
+    };
+
+    const existingScript = document.querySelector<HTMLScriptElement>(
+      'script[data-nestway-turnstile="true"]'
+    );
+    if (win.turnstile?.render) {
+      mountWidget();
+    } else if (existingScript) {
+      existingScript.addEventListener('load', mountWidget);
+    } else {
+      const script = document.createElement('script');
+      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      script.async = true;
+      script.defer = true;
+      script.setAttribute('data-nestway-turnstile', 'true');
+      script.addEventListener('load', mountWidget);
+      document.head.appendChild(script);
+    }
+
+    return () => {
+      cancelled = true;
+      existingScript?.removeEventListener('load', mountWidget);
+      if (widgetId && win.turnstile?.remove) {
+        try {
+          win.turnstile.remove(widgetId);
+        } catch {
+          // ignore teardown errors
+        }
+      }
+    };
+  }, [shouldRenderTurnstileWidget, turnstileSiteKey]);
 
   useEffect(() => {
     setHasSpouseInput(inputs.pension.hasSpouse ?? true);
@@ -787,17 +859,28 @@ export const AiOnboardingChat: React.FC<AiOnboardingChatProps> = ({
 
       {proxyHealth?.turnstileRequired && !proxySessionToken && !byokReady && (
         <div className="turnstile-slot" role="region" aria-label="Turnstile 봇 방지 인증">
-          <label htmlFor="nestway-turnstile-input">
-            <strong>봇 방지 인증(Turnstile) 토큰:</strong>
-          </label>
-          <input
-            id="nestway-turnstile-input"
-            type="text"
-            value={turnstileTokenInput}
-            onChange={(e) => setTurnstileTokenInput(e.target.value)}
-            placeholder="Turnstile 위젯 발급 토큰 입력 (첫 세션 생성 시 1회)"
-            autoComplete="off"
-          />
+          {shouldRenderTurnstileWidget ? (
+            <>
+              <span>
+                <strong>봇 방지 인증(Turnstile):</strong> 아래 체크를 완료하면 무료 온보딩이 시작됩니다.
+              </span>
+              <div ref={turnstileContainerRef} className="turnstile-widget-box" />
+            </>
+          ) : (
+            <>
+              <label htmlFor="nestway-turnstile-input">
+                <strong>봇 방지 인증(Turnstile) 토큰:</strong>
+              </label>
+              <input
+                id="nestway-turnstile-input"
+                type="text"
+                value={turnstileTokenInput}
+                onChange={(e) => setTurnstileTokenInput(e.target.value)}
+                placeholder="Turnstile 위젯 발급 토큰 입력 (첫 세션 생성 시 1회)"
+                autoComplete="off"
+              />
+            </>
+          )}
         </div>
       )}
 

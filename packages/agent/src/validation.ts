@@ -3,7 +3,9 @@ import {
   DEFAULT_SIMULATION_INPUTS,
   type EtfHolding,
   type SimulationInputs,
+  calculateCurrentShelteredTotal,
   defineInputs,
+  rebalanceHoldingsToTotal,
 } from '@nestway/engine';
 import type { DeepPartial, ToolError } from './types';
 
@@ -777,6 +779,51 @@ export function validateAndMergePatch(
       normalized.hybrid.corporateRatio = Math.max(0, 100 - h.personalRatio);
     } else if (typeof h.corporateRatio === 'number' && typeof h.personalRatio !== 'number') {
       normalized.hybrid.personalRatio = Math.max(0, 100 - h.corporateRatio);
+    }
+  }
+
+  // Auto-rebalance ETF holdings proportionally when totals change without an explicit holdings array patch.
+  const assetPatch = isPlainObject(patch.asset) ? patch.asset : null;
+  if (
+    assetPatch &&
+    assetPatch.totalInvestment !== undefined &&
+    assetPatch.holdings === undefined &&
+    normalized.asset.holdings &&
+    normalized.asset.holdings.length > 0
+  ) {
+    normalized.asset.holdings = rebalanceHoldingsToTotal(
+      normalized.asset.holdings,
+      normalized.asset.totalInvestment
+    );
+  }
+
+  const accountsPatch = isPlainObject(patch.accounts) ? patch.accounts : null;
+  const pensionPatch = isPlainObject(patch.pension) ? patch.pension : null;
+  const shelteredBalanceTouched =
+    Boolean(
+      accountsPatch &&
+        (accountsPatch.selfIsaBalance !== undefined ||
+          accountsPatch.spouseIsaBalance !== undefined ||
+          accountsPatch.selfPersonalPensionBalance !== undefined ||
+          accountsPatch.spousePersonalPensionBalance !== undefined ||
+          accountsPatch.selfRetirementPensionBalance !== undefined ||
+          accountsPatch.spouseRetirementPensionBalance !== undefined)
+    ) || Boolean(pensionPatch && pensionPatch.hasSpouse !== undefined);
+  if (
+    shelteredBalanceTouched &&
+    (!accountsPatch || accountsPatch.shelteredHoldings === undefined) &&
+    normalized.accounts.shelteredHoldings &&
+    normalized.accounts.shelteredHoldings.length > 0
+  ) {
+    const shelteredTotal = calculateCurrentShelteredTotal(
+      normalized.accounts,
+      normalized.pension.hasSpouse ?? true
+    );
+    if (shelteredTotal > 0) {
+      normalized.accounts.shelteredHoldings = rebalanceHoldingsToTotal(
+        normalized.accounts.shelteredHoldings,
+        shelteredTotal
+      );
     }
   }
 

@@ -16,6 +16,7 @@ export interface ApiConfig {
   proTokenSecret: string;
   proTokenSecretConfigured: boolean;
   turnstileSecretKey: string;
+  turnstileSiteKey: string;
   allowDevNoTurnstile: boolean;
   onboardingMaxTurns: number;
   corsAllowedOrigins: string[];
@@ -148,6 +149,7 @@ export function loadApiConfig(
     proTokenSecret,
     proTokenSecretConfigured,
     turnstileSecretKey: (env.TURNSTILE_SECRET_KEY ?? '').trim(),
+    turnstileSiteKey: (env.TURNSTILE_SITE_KEY ?? '').trim(),
     allowDevNoTurnstile: !isProd && parseBool(env.ALLOW_DEV_NO_TURNSTILE),
     onboardingMaxTurns,
     corsAllowedOrigins: parseOrigins(env.CORS_ALLOWED_ORIGINS, nodeEnv),

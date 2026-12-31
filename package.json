@@ -16,6 +16,7 @@
     "build:skill": "npm run build -w @nestway/skill",
     "eval:skill": "npm run eval -w @nestway/skill",
     "start": "python3 apps/web/server.py",
+    "start:all": "node scripts/cloudrun-server.mjs",
     "test": "bash scripts/run_tests.sh",
     "typecheck": "tsc --noEmit && tsc -p packages/engine/tsconfig.json --noEmit && tsc -p packages/agent/tsconfig.json --noEmit && tsc -p packages/skill/tsconfig.json --noEmit && tsc -p apps/web/api/tsconfig.json --noEmit && tsc -p apps/web/api/tsconfig.test.json --noEmit"
   },

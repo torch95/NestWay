@@ -400,6 +400,7 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServerHandle
           isProd ||
           Boolean(config.turnstileSecretKey) ||
           (!config.allowDevNoTurnstile && !options.turnstileVerifier),
+        turnstileSiteKey: config.turnstileSiteKey || null,
         devMode: !isProd,
       });
       return;

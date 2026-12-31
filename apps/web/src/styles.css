@@ -6098,3 +6098,38 @@ table th,
   }
 }
 
+.pro-token-section {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.3));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pro-token-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.pro-token-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted, #64748b);
+}
+
+.pro-token-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+.turnstile-widget-box {
+  margin-top: 6px;
+  min-height: 65px;
+}
+
+
