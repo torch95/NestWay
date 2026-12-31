@@ -158,16 +158,16 @@ export function loadApiConfig(
     },
     models: {
       gemini: {
-        fast: parseModel(env.AI_FAST_MODEL_GEMINI, 'gemini-2.5-flash'),
-        strong: parseModel(env.AI_STRONG_MODEL_GEMINI, 'gemini-2.5-pro'),
+        fast: parseModel(env.AI_FAST_MODEL_GEMINI, 'gemini-3.5-flash-lite'),
+        strong: parseModel(env.AI_STRONG_MODEL_GEMINI, 'gemini-4-hydrogen'),
       },
       openai: {
-        fast: parseModel(env.AI_FAST_MODEL_OPENAI, 'gpt-4.1-mini'),
-        strong: parseModel(env.AI_STRONG_MODEL_OPENAI, 'gpt-4.1'),
+        fast: parseModel(env.AI_FAST_MODEL_OPENAI, 'gpt-6-luna'),
+        strong: parseModel(env.AI_STRONG_MODEL_OPENAI, 'gpt-6.2-sol'),
       },
       anthropic: {
-        fast: parseModel(env.AI_FAST_MODEL_ANTHROPIC, 'claude-haiku-4-5'),
-        strong: parseModel(env.AI_STRONG_MODEL_ANTHROPIC, 'claude-sonnet-4-5'),
+        fast: parseModel(env.AI_FAST_MODEL_ANTHROPIC, 'claude-haiku-5-5'),
+        strong: parseModel(env.AI_STRONG_MODEL_ANTHROPIC, 'claude-sonnet-5-6'),
       },
     },
     ocrProvider: parseProvider(env.OCR_PROVIDER),

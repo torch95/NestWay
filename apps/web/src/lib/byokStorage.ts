@@ -9,9 +9,9 @@ export interface ByokConfig {
 export const BYOK_STORAGE_KEY = 'nestway_byok_config_v1';
 
 export const DEFAULT_BYOK_MODELS: Record<ByokProvider, string> = {
-  gemini: 'gemini-2.5-flash',
-  openai: 'gpt-4.1-mini',
-  anthropic: 'claude-sonnet-4-5',
+  gemini: 'gemini-3.5-flash-lite',
+  openai: 'gpt-6-luna',
+  anthropic: 'claude-haiku-5-5',
 };
 
 export const BYOK_PROVIDER_LABELS: Record<ByokProvider, string> = {

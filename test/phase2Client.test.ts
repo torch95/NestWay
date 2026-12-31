@@ -18,6 +18,7 @@ const fs = require('fs');
 const path = require('path');
 import {
   BYOK_STORAGE_KEY,
+  DEFAULT_BYOK_MODELS,
   clearByokConfig,
   isByokConfigured,
   loadByokConfig,
@@ -134,7 +135,9 @@ async function run() {
   assert(saved, 'saveByokConfig should return true');
   const loaded = loadByokConfig(mem);
   assert(loaded !== null && loaded.provider === 'openai', 'Loaded provider mismatch');
-  assert(loaded.model === 'gpt-4.1-mini', 'Blank model falls back to default');
+  assert(loaded.model === 'gpt-6-luna', 'Blank model falls back to default');
+  assert(DEFAULT_BYOK_MODELS.gemini === 'gemini-3.5-flash-lite', 'Gemini default model mismatch');
+  assert(DEFAULT_BYOK_MODELS.anthropic === 'claude-haiku-5-5', 'Anthropic default model mismatch');
   assert(loaded.apiKey === 'sk-test-mock-key', 'Key should be trimmed');
   assert(isByokConfigured(loaded), 'isByokConfigured should be true');
   clearByokConfig(mem);
