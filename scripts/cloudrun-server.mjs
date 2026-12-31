@@ -3,6 +3,7 @@ import { createReadStream, existsSync, statSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { dirname, extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { queryBuiltinEtfCatalog } from '../apps/web/api/dist/etfCatalog.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
@@ -167,7 +168,44 @@ const server = createServer((req, res) => {
       sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', message: 'GET 메서드만 지원합니다.' });
       return;
     }
-    sendJson(res, 200, { items: [], total: 0 });
+    let urlObj;
+    try {
+      urlObj = new URL(rawUrl, 'http://localhost');
+    } catch {
+      sendJson(res, 400, { code: 'BAD_REQUEST', message: '잘못된 요청 경로입니다.' });
+      return;
+    }
+    const q = (urlObj.searchParams.get('q') || urlObj.searchParams.get('query') || '').trim() || null;
+    const rawMarket = (urlObj.searchParams.get('market') || 'ALL').trim().toUpperCase();
+    const market = rawMarket === 'KR' ? 'KRX' : rawMarket;
+    if (!['ALL', 'US', 'KRX'].includes(market)) {
+      sendJson(res, 400, { code: 'INVALID_QUERY', message: "market must be one of ('ALL', 'US', 'KRX')" });
+      return;
+    }
+    const category = (urlObj.searchParams.get('category') || 'ALL').trim().toUpperCase();
+    if (!['ALL', 'INDEX', 'DIVIDEND', 'COVERED_CALL', 'BOND_GOLD'].includes(category)) {
+      sendJson(res, 400, { code: 'INVALID_QUERY', message: "category must be one of ('ALL', 'INDEX', 'DIVIDEND', 'COVERED_CALL', 'BOND_GOLD')" });
+      return;
+    }
+    const rawLimit = (urlObj.searchParams.get('limit') || '').trim();
+    let limit = 100;
+    if (rawLimit) {
+      if (!/^\d+$/.test(rawLimit) || Number(rawLimit) <= 0) {
+        sendJson(res, 400, { code: 'INVALID_QUERY', message: 'limit must be a positive integer' });
+        return;
+      }
+      limit = Math.min(Number(rawLimit), 300);
+    }
+    const rawTickers = (urlObj.searchParams.get('tickers') || '').trim();
+    let tickers = null;
+    if (rawTickers) {
+      tickers = rawTickers.split(',').map((t) => t.trim().toUpperCase()).filter(Boolean);
+      if (tickers.length === 0 || tickers.length > 20 || tickers.some((t) => !/^[A-Z0-9.-]{1,12}$/.test(t))) {
+        sendJson(res, 400, { code: 'INVALID_QUERY', message: 'tickers must contain 1..20 valid symbols' });
+        return;
+      }
+    }
+    sendJson(res, 200, queryBuiltinEtfCatalog({ q, market, category, limit, tickers }));
     return;
   }
 

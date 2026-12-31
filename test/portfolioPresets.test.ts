@@ -1,9 +1,11 @@
 import {
+  BUILTIN_ETF_CATALOG,
   PORTFOLIO_PRESETS,
   SHELTERED_PORTFOLIO_PRESETS,
   addHoldingKeepingTotal,
   applyPresetToHoldings,
   holdingFromCatalogRow,
+  queryBuiltinEtfCatalog,
   rebalanceHoldingsToTotal,
   scalePresetToTotal,
   type EtfCatalogRow,
@@ -150,5 +152,40 @@ const shEv = evaluateShelteredPortfolio(
 );
 check(shEv.effectiveTotalReturn > 0 && shEv.overseasDirectRatio === 0, 'evaluateShelteredPortfolio: KRX holdings yield 0% overseasDirectRatio');
 check(evaluateHoldingsList([]) === null, 'evaluateHoldingsList([]) returns null');
+
+// 8. Built-in fallback catalog covers every preset ticker and matches server query semantics
+check(!BUILTIN_ETF_CATALOG.some((r) => r.ticker === '448290'), '448290 excluded from BUILTIN_ETF_CATALOG');
+check(BUILTIN_ETF_CATALOG.length >= 40, 'BUILTIN_ETF_CATALOG has curated US + KRX universe');
+for (const p of [...PORTFOLIO_PRESETS, ...SHELTERED_PORTFOLIO_PRESETS]) {
+  const res = applyPresetToHoldings(p, 1_000_000_000, BUILTIN_ETF_CATALOG as EtfCatalogRow[]);
+  check(res.missing.length === 0, `BUILTIN_ETF_CATALOG resolves all legs for ${p.id}`);
+  check(res.holdings.length === p.legs.length, `preset ${p.id} yields full holdings`);
+  check(sum(res.holdings.map((h) => h.amount)) === 1_000_000_000, `preset ${p.id} Σ == 10억`);
+}
+const allWeatherApplied = applyPresetToHoldings(
+  PORTFOLIO_PRESETS.find((p) => p.id === 'all_weather')!,
+  1_000_000_000,
+  BUILTIN_ETF_CATALOG as EtfCatalogRow[],
+);
+const allWeatherEval = evaluatePortfolio({
+  ...DEFAULT_SIMULATION_INPUTS.asset,
+  inputMode: 'detailed',
+  holdings: allWeatherApplied.holdings,
+  totalInvestment: 1_000_000_000,
+});
+check(
+  Math.abs(allWeatherEval.effectiveTotalReturn - 5.4) > 0.2,
+  'all_weather preset produces distinct return vs macro default 5.40%',
+);
+const tickerLookup = queryBuiltinEtfCatalog({ tickers: ['VOO', 'TLT', 'GLD', 'SCHD'] });
+check(tickerLookup.items.map((i) => i.ticker).join(',') === 'VOO,TLT,GLD,SCHD', 'tickers lookup preserves exact order');
+check(queryBuiltinEtfCatalog({ q: 'SCHD' }).items[0]?.ticker === 'SCHD', 'exact ticker ranks first');
+check(queryBuiltinEtfCatalog({ q: '미국배당다우존스', market: 'KRX' }).items.length >= 2, 'Korean name search works on KRX');
+check(queryBuiltinEtfCatalog({ market: 'US' }).items.every((i) => i.market === 'US'), 'market=US filter works');
+check(queryBuiltinEtfCatalog({ market: 'KR' }).items.every((i) => i.market === 'KRX'), 'market=KR normalizes to KRX');
+check(queryBuiltinEtfCatalog({ category: 'COVERED_CALL' }).items.every((i) => i.category === 'COVERED_CALL'), 'category=COVERED_CALL works');
+check(queryBuiltinEtfCatalog({ category: 'BOND_GOLD' }).items.length >= 5, 'category=BOND_GOLD returns bond/gold/reit ETFs');
+check(queryBuiltinEtfCatalog({ category: 'INDEX', market: 'KRX' }).items.length >= 4, 'category=INDEX on KRX works');
+check(queryBuiltinEtfCatalog({ category: 'DIVIDEND' }).items.length >= 5, 'category=DIVIDEND works');
 
 console.log(`✅ PASS: portfolioPresets.test.ts (${n} assertions passed)`);

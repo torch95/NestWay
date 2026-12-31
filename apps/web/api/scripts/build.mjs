@@ -36,4 +36,20 @@ execFileSync(
   { cwd: repoRoot, stdio: 'inherit' }
 );
 
-console.log('[BUILD] apps/web/api/dist/server.mjs ready');
+const etfCatalogEntry = resolve(repoRoot, 'packages/engine/src/etfCatalogFallback.ts');
+const etfCatalogOut = resolve(apiRoot, 'dist/etfCatalog.mjs');
+execFileSync(
+  esbuildBin,
+  [
+    etfCatalogEntry,
+    '--bundle',
+    '--platform=node',
+    '--format=esm',
+    '--target=node22',
+    '--log-level=warning',
+    `--outfile=${etfCatalogOut}`,
+  ],
+  { cwd: repoRoot, stdio: 'inherit' }
+);
+
+console.log('[BUILD] apps/web/api/dist/server.mjs & etfCatalog.mjs ready');

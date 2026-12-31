@@ -9,6 +9,7 @@ import {
   evaluatePortfolio,
   evaluateShelteredPortfolio,
   holdingFromCatalogRow,
+  queryBuiltinEtfCatalog,
   rebalanceHoldingsToTotal,
   type EtfCatalogRow,
   type EtfHolding,
@@ -80,9 +81,12 @@ export const EtfPortfolioBuilder: React.FC<EtfPortfolioBuilderProps> = ({
     return isShelteredScope ? evaluateShelteredPortfolio(inputs.accounts, genEval) : genEval;
   }, [inputs.asset, inputs.accounts, isShelteredScope]);
 
-  // --- Preset metadata (resolved once from the catalog so figures track the DB) ---
-  const [presetRows, setPresetRows] = useState<EtfCatalogRow[]>([]);
-  const [presetState, setPresetState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  // --- Preset metadata (server catalog with built-in curated fallback) ---
+  const [presetRows, setPresetRows] = useState<EtfCatalogRow[]>(() =>
+    queryBuiltinEtfCatalog({ tickers: PRESET_TICKERS }).items
+  );
+  const [presetState, setPresetState] = useState<'idle' | 'loading' | 'ready' | 'error'>('ready');
+  const [serverCatalogEmpty, setServerCatalogEmpty] = useState(false);
   const [previewId, setPreviewId] = useState<PortfolioPresetId | null>(null);
 
   useEffect(() => {
@@ -91,18 +95,27 @@ export const EtfPortfolioBuilder: React.FC<EtfPortfolioBuilderProps> = ({
 
   useEffect(() => {
     let cancelled = false;
-    setPresetState('loading');
+    const builtinRows = queryBuiltinEtfCatalog({ tickers: PRESET_TICKERS }).items;
     fetchWithTimeout(`/api/etf/list?tickers=${encodeURIComponent(PRESET_TICKERS.join(','))}`)
       .then(async (res) => {
         if (!res.ok) throw new Error(`preset meta ${res.status}`);
         const data = await res.json();
         if (!cancelled) {
-          setPresetRows(Array.isArray(data.items) ? data.items : []);
+          const serverItems: EtfCatalogRow[] = Array.isArray(data.items) ? data.items : [];
+          setServerCatalogEmpty(serverItems.length === 0 || data.source === 'builtin');
+          const byTicker = new Map<string, EtfCatalogRow>();
+          for (const r of builtinRows) byTicker.set(r.ticker.toUpperCase(), r);
+          for (const r of serverItems) byTicker.set(r.ticker.toUpperCase(), r);
+          setPresetRows(Array.from(byTicker.values()));
           setPresetState('ready');
         }
       })
       .catch(() => {
-        if (!cancelled) setPresetState('error');
+        if (!cancelled) {
+          setServerCatalogEmpty(true);
+          setPresetRows(builtinRows);
+          setPresetState('ready');
+        }
       });
     return () => {
       cancelled = true;
@@ -171,6 +184,23 @@ export const EtfPortfolioBuilder: React.FC<EtfPortfolioBuilderProps> = ({
 
   useEffect(() => {
     let cancelled = false;
+    const applyResults = (rawItems: EtfCatalogRow[], total: number) => {
+      const filtered = isShelteredScope
+        ? rawItems.filter((r) => r.market === 'KRX' && (r.eligibleIsa || r.eligiblePension))
+        : rawItems;
+      setResults(filtered);
+      setResultTotal(isShelteredScope ? filtered.length : total);
+      setExplorerState('ready');
+    };
+    const runFallback = () => {
+      const fb = queryBuiltinEtfCatalog({
+        q: query.trim() || null,
+        market: effectiveMarket,
+        category: group,
+        limit: EXPLORER_PAGE_SIZE,
+      });
+      applyResults(fb.items, fb.total);
+    };
     const timer = window.setTimeout(async () => {
       setExplorerState('loading');
       try {
@@ -185,18 +215,16 @@ export const EtfPortfolioBuilder: React.FC<EtfPortfolioBuilderProps> = ({
         const data = await res.json();
         if (!cancelled) {
           const rawItems: EtfCatalogRow[] = Array.isArray(data.items) ? data.items : [];
-          const filtered = isShelteredScope
-            ? rawItems.filter((r) => r.market === 'KRX' && (r.eligibleIsa || r.eligiblePension))
-            : rawItems;
-          setResults(filtered);
-          setResultTotal(isShelteredScope ? filtered.length : Number(data.total) || 0);
-          setExplorerState('ready');
+          if (rawItems.length === 0 && (serverCatalogEmpty || data.source === 'builtin')) {
+            runFallback();
+          } else {
+            applyResults(rawItems, Number(data.total) || rawItems.length);
+          }
         }
       } catch {
         if (!cancelled) {
-          setResults([]);
-          setResultTotal(0);
-          setExplorerState('error');
+          setServerCatalogEmpty(true);
+          runFallback();
         }
       }
     }, 180);
@@ -204,7 +232,7 @@ export const EtfPortfolioBuilder: React.FC<EtfPortfolioBuilderProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [query, effectiveMarket, group, isShelteredScope]);
+  }, [query, effectiveMarket, group, isShelteredScope, serverCatalogEmpty]);
 
   const heldTickers = useMemo(() => new Set(holdings.map((h) => h.ticker)), [holdings]);
 
